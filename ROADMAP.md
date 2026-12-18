@@ -3,23 +3,28 @@
 ## Phase 0 - Scaffold
 - [x] Create handlepay repo
 - [x] Add base README/gitignore/roadmap
-- [ ] Copy circuit baseline
-- [ ] Copy http-prover baseline
-- [ ] Verify baseline tooling/build
+- [x] Copy circuit baseline
+- [x] Copy http-prover baseline
+- [x] Verify baseline tooling/build
 
 ## Phase 1 - Circuit + identity model
-- [ ] Rebrand copy-safe names in new code/docs
-- [ ] Confirm identity type mapping vs Privy linked_accounts fields
-- [ ] Confirm Stellar wallet binding (`wallet_hash` for `G...`; EVM `wallet` field 0 for non-EVM)
+- [x] Rebrand copy-safe names in new code/docs
+- [x] Confirm identity type mapping vs Privy linked_accounts fields (`docs/IDENTITY.md`)
+- [x] Confirm Stellar wallet binding (`wallet_hash` for `G...`; EVM `wallet` field 0 for non-EVM)
+
+Note: the copied circuit and proof artifacts still use `p2id.identity.v1` as the hash domain prefix. Changing it requires a new circuit version and regenerated proof artifacts.
 
 ## Phase 2 - HTTP prover
-- [ ] Adapt service/config naming for HandlePay
+- [x] Adapt service/config naming for HandlePay
 - [ ] Privy JWT verify + witness build for selected identity + Stellar wallet
 - [ ] Proof output/API for Stellar claim flow
 
 ## Phase 3 - Stellar/Soroban contract scaffold
-- [ ] Scaffold Soroban workspace (factory/vault/policy/verifier-interface)
-- [ ] Define storage/events/errors for deposit/claim/refund/owner cache
+- [x] Scaffold Soroban workspace (router/vault/policy/verifier + shared types)
+- [x] Define storage/events/errors for deposit/claim/refund/owner cache
+- [x] Verify `cargo test` and `stellar contract build` pass cleanly
+
+Note: business methods are stubs until the proof path is selected. The verifier interface returns raw bytes for now.
 
 ## Phase 4 - Verifier/proving path
 - [ ] Spike Soroban-verifiable proof path and cost
