@@ -24,12 +24,13 @@ Note: the copied circuit and proof artifacts still use `p2id.identity.v1` as the
 - [x] Define storage/events/errors for deposit/claim/refund/owner cache
 - [x] Verify `cargo test` and `stellar contract build` pass cleanly
 
-Note: business methods are stubs until the claim path is wired. The verifier now returns a decoded `Attestation`.
+Note: the vault funds deposits and routes refresh/claim/refund through the router. The verifier returns a decoded `Attestation`.
 
 ## Phase 4 - Verifier/proving path
 - [x] Spike Soroban-verifiable proof path and cost (`docs/PROOF_PATH.md`)
 - [x] Implement verifier contract + wire prover artifacts
-- [ ] On-chain claim verifies proof and releases to bound Stellar wallet
+- [x] Wire on-chain claim path (verify attestation, bind Stellar wallet hash, settle, consume deposit, cache freshness)
+- [ ] End-to-end claim with real Sunspot proof payload from http-prover
 
 Note: the embedded Groth16 key is a development key from a local single-party setup. Production needs a ceremony-generated key and a recorded circuit version before mainnet.
 

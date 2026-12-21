@@ -1,8 +1,9 @@
 #![no_std]
 
+use handlepay_types::Attestation;
 use soroban_sdk::crypto::bn254::{Bn254Fr, Bn254G1Affine, Bn254G2Affine};
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, Bytes, BytesN, Env, Vec,
+    contract, contracterror, contractimpl, panic_with_error, Bytes, BytesN, Env, Vec,
 };
 
 mod verifying_key;
@@ -37,15 +38,6 @@ pub enum VerifierError {
     InvalidPayload = 2,
     InvalidProof = 3,
     InvalidPublicInput = 4,
-}
-
-#[contracttype]
-#[derive(Clone)]
-pub struct Attestation {
-    pub signer_key: BytesN<64>,
-    pub identity_hash: BytesN<32>,
-    pub wallet_hash: BytesN<32>,
-    pub iat: u64,
 }
 
 #[contract]
