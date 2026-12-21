@@ -13,4 +13,5 @@ handlepay-types = { path = "../../crates/handlepay-types" }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
+handlepay-router = { path = "../handlepay-router" }
 soroban-sdk = { workspace = true, features = ["testutils"] }

@@ -841,6 +841,7 @@ dependencies = [
 name = "handlepay-vault"
 version = "0.0.0"
 dependencies = [
+ "handlepay-router",
  "handlepay-types",
  "soroban-sdk",
 ]
@@ -849,6 +850,7 @@ dependencies = [
 name = "handlepay-verifier"
 version = "0.0.0"
 dependencies = [
+ "handlepay-types",
  "soroban-sdk",
 ]
 

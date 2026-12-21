@@ -12,4 +12,4 @@ HandlePay lets people send funds to an identity (email, handle, phone, wallet) a
 
 ## Status
 
-Early scaffold. The copied prover is standalone and its baseline tests pass. The Soroban verifier checks Sunspot/Groth16 proofs; router, vault, and policy business methods remain stubs.
+Early scaffold. The copied prover is standalone and its baseline tests pass. The Soroban verifier checks Sunspot/Groth16 proofs, and the vault/router claim path is wired with deposit consumption and owner-cache freshness checks. Remaining work is end-to-end prover-to-contract claim flow and policy/refund hardening.

@@ -17,6 +17,11 @@ pub const IDENTITY_TYPE_INSTAGRAM_OAUTH: u32 = 10;
 pub const IDENTITY_TYPE_FARCASTER: u32 = 11;
 pub const IDENTITY_TYPE_WALLET: u32 = 12;
 
+pub const PROOF_LEN: u32 = 388;
+pub const PUBLIC_WITNESS_LEN: u32 = 364;
+pub const PROOF_PAYLOAD_LEN: u32 = PROOF_LEN + PUBLIC_WITNESS_LEN;
+pub const FUTURE_SLACK_SECS: u64 = 300;
+
 pub fn identity_hash(env: &Env, identity_type: u32, value: &Bytes) -> BytesN<32> {
     let mut input = Bytes::new(env);
     input.append(&Bytes::from_slice(env, IDENTITY_DOMAIN_PREFIX));
@@ -25,14 +30,18 @@ pub fn identity_hash(env: &Env, identity_type: u32, value: &Bytes) -> BytesN<32>
     env.crypto().sha256(&input).into()
 }
 
+pub fn wallet_hash(env: &Env, wallet: &Address) -> BytesN<32> {
+    let address = wallet.to_string();
+    identity_hash(env, IDENTITY_TYPE_WALLET, &address.to_bytes())
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub struct Attestation {
-    pub identity_type: u32,
+    pub signer_key: BytesN<64>,
+    pub identity_hash: BytesN<32>,
     pub wallet_hash: BytesN<32>,
     pub iat: u64,
-    pub signer_x: BytesN<32>,
-    pub signer_y: BytesN<32>,
 }
 
 #[contracttype]
@@ -40,7 +49,8 @@ pub struct Attestation {
 pub struct Deposit {
     pub id: u64,
     pub funder: Address,
-    pub verifier: BytesN<32>,
+    pub vault: Address,
+    pub verifier: Address,
     pub identity_hash: BytesN<32>,
     pub token: Address,
     pub amount: i128,
@@ -53,7 +63,8 @@ pub struct Deposit {
 #[contracttype]
 #[derive(Clone)]
 pub struct OwnerCache {
-    pub verifier: BytesN<32>,
+    pub verifier: Address,
+    pub identity_hash: BytesN<32>,
     pub wallet_hash: BytesN<32>,
     pub iat: u64,
 }
