@@ -1,0 +1,21 @@
+[package]
+name = "handlepay-batch"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+handlepay-types = { path = "../../crates/handlepay-types" }
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+handlepay-policy = { path = "../handlepay-policy" }
+handlepay-router = { path = "../handlepay-router" }
+handlepay-test-fixtures = { path = "../../crates/handlepay-test-fixtures" }
+handlepay-vault = { path = "../handlepay-vault" }
+handlepay-verifier = { path = "../handlepay-verifier" }
+soroban-sdk = { workspace = true, features = ["testutils"] }
