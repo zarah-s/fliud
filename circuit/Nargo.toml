@@ -1,7 +1,7 @@
 [package]
-name = "pvium_identity"
+name = "handlepay_identity"
 type = "bin"
-authors = ["pvium"]
+authors = ["HandlePay"]
 compiler_version = ">=1.0.0"
 
 [dependencies]

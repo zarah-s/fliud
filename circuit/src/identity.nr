@@ -74,7 +74,7 @@ pub global KEY_NAMES: [[u8; MAX_KEY_LEN]; NUM_TYPES] = [
 pub global KEY_LENS: [u32; NUM_TYPES] = [7, 6, 5, 8, 8, 8, 5, 5, 8, 8, 8, 8, 7];
 
 /// Whether the value is ASCII-lowercased before hashing.
-/// Wallet addresses are left untouched: Solana base58 is case-sensitive.
+/// Stellar wallet strkeys are case-sensitive and left untouched.
 pub global CASE_INSENSITIVE: [bool; NUM_TYPES] =
     [true, false, true, true, true, true, true, true, true, true, true, true, false];
 

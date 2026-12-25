@@ -36,7 +36,7 @@ export async function deliver(callbackUrl: string, jobId: string, body: string):
   try {
     const res = await fetch(callbackUrl, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-pvium-job-id': jobId },
+      headers: { 'content-type': 'application/json', 'x-handlepay-job-id': jobId },
       body,
       signal: AbortSignal.timeout(15_000),
     });

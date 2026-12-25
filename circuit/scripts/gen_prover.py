@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build Prover.toml for the pvium_identity circuit.
+"""Build Prover.toml for the handlepay_identity circuit.
 
 Usage:
-  gen_prover.py --jwt <token> --pubkey <signer.pem> --type email --value test-9988@privy.io [--wallet 0x..] [-o Prover.toml]
+  gen_prover.py --jwt <token> --pubkey <signer.pem> --type email --value test-9988@privy.io [--wallet G...] [-o Prover.toml]
   gen_prover.py --jwt <token> --pubkey <signer.pem> --type github_oauth --value dephizee
 
 --type email is proven by whichever linked account carries the address: a Privy email account,
@@ -20,7 +20,7 @@ MAX_HEADER_B64_LEN = 128
 MAX_B64_LEN = 8000
 MAX_SIGNING_LEN = MAX_HEADER_B64_LEN + 1 + MAX_B64_LEN
 MAX_VALUE_LEN = 128
-HASH_PREFIX = b"p2id.identity.v1"
+HASH_PREFIX = b"handlepay.identity.v1"
 
 # Must match src/identity.nr: id -> (type string, value key, case_insensitive)
 TYPES = {
@@ -107,11 +107,27 @@ def find_member(hay: bytes, key: bytes, start=0, end=None) -> int:
     raise SystemExit(f"could not find member {key!r}")
 
 
+B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+def is_stellar_address(s: str) -> bool:
+    """Strict Stellar public strkey check: 'G' + 55 base32 chars + valid CRC16-XModem."""
+    if len(s) != 56 or s[0] != "G" or any(c not in B32_ALPHABET for c in s):
+        return False
+    bits = "".join(f"{B32_ALPHABET.index(c):05b}" for c in s)
+    data = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    crc = 0
+    for b in data[:-2]:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    # Stellar strkey checksum is CRC16-XModem in little-endian byte order.
+    return data[0] == 48 and crc == int.from_bytes(data[-2:], "little")
+
+
 def normalize_value(type_id: int, value: str, ci: bool) -> str:
-    """ASCII-lowercase for case-insensitive types and for EVM (0x…) wallet addresses."""
-    if ci or (type_id == TYPES["wallet"][0] and value.startswith("0x")):
-        return value.lower()
-    return value
+    """ASCII-lowercase for case-insensitive types; Stellar strkeys are untouched."""
+    return value.lower() if ci else value
 
 
 def identity_hash(type_id: int, value: str, ci: bool) -> bytes:
@@ -197,11 +213,15 @@ def main():
         raise SystemExit(f"token too large for circuit limits (header {len(header_b64)}, payload {len(payload_b64)})")
 
     type_id, key, ci = TYPES[a.type]
+    if type_id == TYPES["wallet"][0] and not is_stellar_address(a.value):
+        raise SystemExit("wallet identity must be a valid Stellar strkey (G...)")
+    if a.wallet is not None and not is_stellar_address(a.wallet):
+        raise SystemExit("--wallet must be a valid Stellar strkey (G...)")
     value = a.value.encode()
     if not 1 <= len(value) <= MAX_VALUE_LEN:
         raise SystemExit("value length out of range")
 
-    # Anchor: the top-level "linked_accounts":"..." string. The account object must be inside it.
+    # Link point: the top-level "linked_accounts":"..." string. The account object must be inside it.
     in_string = string_map(payload)
     la_key = b'"linked_accounts":"'
     la_idx = find_top_level(payload, in_string, la_key)
@@ -213,11 +233,8 @@ def main():
     # Locate the identity's account object, and optionally the wallet's, inside that string.
     acct_start, acct_end, type_idx, value_idx, source_id = locate_identity(payload, la_value_start, la_end, a.type, value)
     wallet = (0, 0, 0, 0, 0)
-    # Public `wallet` input: the EVM address as a field, which the circuit checks against the
-    # 0x-hex value it reads from the token. Zero for base58 wallets or no wallet slot.
-    wallet_field = 0
-    if a.wallet:
-        wid, wkey, _ = TYPES["wallet"]
+    if a.wallet is not None:
+        _, wkey, _ = TYPES["wallet"]
         wv = a.wallet.encode()
         if not 1 <= len(wv) <= MAX_VALUE_LEN:
             raise SystemExit("wallet length out of range")
@@ -225,10 +242,6 @@ def main():
         if not found:
             raise SystemExit(f"no linked account with type=wallet and address={a.wallet}")
         wallet = found + (len(wv),)
-        if a.wallet.lower().startswith("0x"):
-            if len(a.wallet) != 42:
-                raise SystemExit("EVM wallet must be 0x + 40 hex chars")
-            wallet_field = int(a.wallet, 16)
 
     iat_idx = find_top_level(payload, in_string, b'"iat":')
     iat = int(payload[iat_idx + 6:iat_idx + 16])
@@ -255,7 +268,7 @@ def main():
         f'wallet_value_idx = "{wallet[3]}"',
         f'wallet_value_len = "{wallet[4]}"',
         f'identity_type = "{type_id}"',
-        f'wallet = "{wallet_field:#x}"',
+        f'wallet = "0"',
     ]
     with open(a.out, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -275,7 +288,7 @@ def main():
     print(f"  iat               = {iat}")
     print(f"  identity_hash     = 0x{ih.hex()}")
     print(f"  identity_hash_hi/lo = 0x{ihi:032x} / 0x{ilo:032x}")
-    wh = identity_hash(TYPES["wallet"][0], a.wallet, False) if a.wallet else bytes(32)
+    wh = identity_hash(TYPES["wallet"][0], a.wallet, False) if a.wallet is not None else bytes(32)
     whi, wlo = split_hash(wh)
     print(f"  wallet_hash       = 0x{wh.hex()}" + ("" if a.wallet else "  (no wallet slot)"))
     print(f"  wallet_hash_hi/lo = 0x{whi:032x} / 0x{wlo:032x}")

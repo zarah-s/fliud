@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 
 /**
  * One line per request on stdout (PM2 / Railway collect it):
- *   2026-09-14T10:00:00.000Z POST /attestations 202 14ms ip=1.2.3.4 mode=async type=email wallet=0x… job=…
+ *   2026-09-14T10:00:00.000Z POST /attestations 202 14ms ip=1.2.3.4 mode=async type=email wallet=G… job=…
  * Never logs the token or the identity value: one is a credential, the other personal data.
  */
 function requestLog(req: Request, res: Response, next: NextFunction) {
@@ -48,11 +48,11 @@ export function createApp(cfg: ProverConfig, secret: string) {
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/healthz', (_req, res) => {
-    const solana = service.solana;
-    const ok = !solana.enabled || solana.ready;
+    const stellar = service.stellar;
+    const ok = !stellar.enabled || stellar.ready;
     res.status(ok ? 200 : 503).json({
-      ok, circuitVersion: service.version.circuitVersion, vkHash: service.version.vkSha256, ...service.stats,
-      solana, jobs: outbox.counts(),
+      ok, circuitVersion: service.version.circuitVersion, vkHash: service.stellar.vkHash ?? service.version.sunspotVkSha256, ...service.stats,
+      stellar, jobs: outbox.counts(),
     });
   });
 

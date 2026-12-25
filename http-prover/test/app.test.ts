@@ -9,9 +9,9 @@ import { configFromEnv } from '../src/config.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SERVED_VERSION: number = JSON.parse(readFileSync(join(here, '..', 'circuit', 'version.json'), 'utf8')).circuitVersion;
-const pemFile = join(here, '..', '..', 'circuit', 'test', 'fixtures', 'privy_es256_public.pem');
+const pemFile = join(here, '..', '..', 'circuit', 'test', 'fixtures', 'test_es256_public.pem');
 const cfg = configFromEnv({ ...process.env, PRIVY_JWKS_URL: undefined, PRIVY_PUBLIC_KEY_PEM_FILE: pemFile,
-  CIRCUIT_JSON: join(here, '..', 'circuit', 'pvium_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
+  CIRCUIT_JSON: join(here, '..', 'circuit', 'handlepay_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
   CIRCUIT_VERSION_JSON: join(here, '..', 'circuit', 'version.json'), ALLOW_HTTP_CALLBACKS: 'true', MAX_QUEUE: '0', DB_PATH: ':memory:' });
 const SECRET = 's3cret';
 const app = createApp(cfg, SECRET);
@@ -42,7 +42,7 @@ test('healthz is open and reports the circuit version', async () => {
 });
 
 test('rejects a circuit version this prover does not serve', async () => {
-  const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: '0x1', version: SERVED_VERSION + 1 }, `Bearer ${SECRET}`);
+  const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR', version: SERVED_VERSION + 1 }, `Bearer ${SECRET}`);
   assert.equal(r.status, 400);
   assert.match(((await r.json()) as { error: string }).error, new RegExp(`unsupported circuit version ${SERVED_VERSION + 1}`));
 });
@@ -62,7 +62,7 @@ test('rejects invalid JSON and invalid bodies with 400', async () => {
 
 test('rejects an untrusted token with 401', async () => {
   const fake = 'eyJhbGciOiJFUzI1NiJ9.eyJpYXQiOjF9.' + Buffer.alloc(64, 1).toString('base64url');
-  const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: fake, wallet: '0x1' }, `Bearer ${SECRET}`);
+  const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: fake, wallet: 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR' }, `Bearer ${SECRET}`);
   assert.equal(r.status, 401);
 });
 
@@ -70,20 +70,20 @@ test('trusts every key across several JWKS sources; the token picks its own', as
   const { createServer } = await import('node:http');
   const { createPublicKey, readFileSync } = await import('node:crypto').then(async (c) => ({ ...c, readFileSync: (await import('node:fs')).readFileSync }));
   const { authenticate, parseToken, trustedKeys } = await import('../src/token.js');
-  const real = createPublicKey(readFileSync(pemFile)).export({ format: 'jwk' });
-  const other = createPublicKey(readFileSync(join(here, '..', '..', 'circuit', 'test', 'fixtures', 'test_es256_public.pem'))).export({ format: 'jwk' });
+  const signer = createPublicKey(readFileSync(pemFile)).export({ format: 'jwk' });
+  const other = createPublicKey(readFileSync(join(here, '..', '..', 'circuit', 'test', 'fixtures', 'privy_es256_public.pem'))).export({ format: 'jwk' });
   const serve = (jwk: object, kid: string) => {
     const s = createServer((_, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ keys: [{ ...jwk, kid }] })); });
     return new Promise<{ url: string; close: () => void }>((ok) => s.listen(0, () => ok({ url: `http://127.0.0.1:${(s.address() as { port: number }).port}/jwks.json`, close: () => s.close() })));
   };
-  const a = await serve(other, 'sandbox-key');
-  const b = await serve(real, 'Lp_q4NY6tg5jSdiD790AIm01JR7GIJ_xmDVZZ6MVAfM');
+  const a = await serve(other, 'other-key');
+  const b = await serve(signer, 'sandbox-key');
   try {
     const source = { jwksUrls: [a.url, b.url] };
     assert.equal((await trustedKeys(source)).length, 2);
     const jwt = readFileSync(join(here, '..', '..', 'circuit', 'test', 'fixtures', 'sample_token.jwt'), 'utf8').trim();
     const key = await authenticate(parseToken(jwt), source);
-    assert.equal(key.kid, 'Lp_q4NY6tg5jSdiD790AIm01JR7GIJ_xmDVZZ6MVAfM');
+    assert.equal(key.kid, 'sandbox-key');
     await assert.rejects(() => authenticate(parseToken(jwt), { jwksUrls: [a.url] }));
   } finally {
     a.close(); b.close();
@@ -100,7 +100,7 @@ test('healthz reports queue stats', async () => {
 test('async: answers 202 and delivers the outcome to the callback URL', async () => {
   const hook = await receiver();
   try {
-    const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: '0x1', callbackUrl: hook.url }, `Bearer ${SECRET}`);
+    const r = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR', callbackUrl: hook.url }, `Bearer ${SECRET}`);
     assert.equal(r.status, 202);
     const { jobId, status } = (await r.json()) as { jobId: string; status: string };
     assert.equal(status, 'queued');
@@ -122,7 +122,7 @@ test('async: answers 202 and delivers the outcome to the callback URL', async ()
 });
 
 test('async: rejects bad callback URLs up front', async () => {
-  const bad = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: '0x1', callbackUrl: 'not a url' }, `Bearer ${SECRET}`);
+  const bad = await post({ identityType: 'email', identityValue: 'a@b.c', jwt: 'x.y.z', wallet: 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR', callbackUrl: 'not a url' }, `Bearer ${SECRET}`);
   assert.equal(bad.status, 400);
   const badBody = await post({ identityType: 'email', jwt: 'x.y.z', callbackUrl: 'https://example.com/hook' }, `Bearer ${SECRET}`);
   assert.equal(badBody.status, 400); // identityValue missing: validated before accepting

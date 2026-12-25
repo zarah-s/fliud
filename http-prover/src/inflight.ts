@@ -18,11 +18,11 @@ export class InFlightJobs {
 
   /** Key for a request. Values are normalised the way the identity hash is, so case does not split jobs. */
   static key(req: { identityType: string; identityValue: string; wallet?: string; network?: string }, callbackUrl: URL): string {
-    const value = req.identityType === 'phone' || (req.identityType === 'wallet' && !req.identityValue.startsWith('0x')) ? req.identityValue : req.identityValue.toLowerCase();
-    const wallet = req.wallet === undefined ? '' : req.wallet.startsWith('0x') ? req.wallet.toLowerCase() : req.wallet;
+    const value = req.identityType === 'phone' || req.identityType === 'wallet' ? req.identityValue : req.identityValue.toLowerCase();
+    const wallet = req.wallet ?? '';
     // Length-prefixed fields, so no value can be crafted to collide with another field split.
     const h = createHash('sha256');
-    const network = (req.network ?? 'ethereum').toLowerCase();
+    const network = (req.network ?? 'stellar').toLowerCase();
     for (const part of [req.identityType, value, wallet, network, callbackUrl.toString()]) h.update(`${Buffer.byteLength(part)}:${part}`);
     return h.digest('hex');
   }

@@ -9,6 +9,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 FIX = os.path.join(HERE, "fixtures")
 NODE = os.environ.get("NODE", "node")
+W1 = "GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR"
+W_DECOY = "GD5M4736VHJ2QINYAUTZWV4AY33CDMH6EBSLDTLPXUS3F4XGKRMWI35C"
+W_UNLINKED = "GCVMJJXNF33QCBIE7R7D6LFUP5WKWVTRBJ3MM5KBTTW6VC5RIXRJOGG6"
 
 
 def run(cmd, **kw):
@@ -54,7 +57,7 @@ def main():
         payload = json.load(f)
     payload["custom_metadata"] = json.dumps(
         {"type": "email", "address": "victim@example.com", "iat": 1,
-         "wallet": {"type": "wallet", "address": "0xAttacker000000000000000000000000000000000"}},
+         "wallet": {"type": "wallet", "address": W_DECOY}},
         separators=(",", ":"),
     )
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
@@ -69,7 +72,7 @@ def main():
     r = run([sys.executable, os.path.join(ROOT, "scripts/gen_prover.py"), "--jwt", token,
              "--pubkey", os.path.join(FIX, "test_es256_public.pem"),
              "--type", "email", "--value", "test-9988@privy.io",
-             "--wallet", "0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98", "-o", os.path.join(ROOT, "ProverAdvBase.toml")])
+             "--wallet", W1, "-o", os.path.join(ROOT, "ProverAdvBase.toml")])
     if r.returncode != 0:
         print(r.stderr); sys.exit(1)
     with open(os.path.join(ROOT, "ProverAdvBase.toml")) as f:
@@ -117,7 +120,7 @@ def main():
     assert -1 not in (w_start, w_end, wt_idx, wv_idx)
     attack = base
     for k, v in (("wallet_acct_start", w_start), ("wallet_acct_end", w_end), ("wallet_type_idx", wt_idx),
-                 ("wallet_value_idx", wv_idx), ("wallet_value_len", len("0xAttacker000000000000000000000000000000000"))):
+                 ("wallet_value_idx", wv_idx), ("wallet_value_len", len(W_DECOY))):
         attack = set_field(attack, k, v)
     expect_fail("attack D: decoy wallet object in custom_metadata", execute(attack, "D"),
                 "account object is not inside linked_accounts")
@@ -144,7 +147,7 @@ def main():
     #     nested inside a real array element, so it is flat and inside linked_accounts but not a
     #     direct member of the account array.
     la = json.loads(payload["linked_accounts"])
-    la.append({"type": "wallet", "address": "0x0000000000000000000000000000000000000001", "chain_type": "ethereum",
+    la.append({"type": "wallet", "address": W_DECOY, "chain_type": "stellar",
                "meta": {"type": "email", "address": "victim@example.com"}})
     payload2 = dict(payload)
     payload2["linked_accounts"] = json.dumps(la, separators=(",", ":"))
@@ -160,7 +163,7 @@ def main():
     r = run([sys.executable, os.path.join(ROOT, "scripts/gen_prover.py"), "--jwt", token2,
              "--pubkey", os.path.join(FIX, "test_es256_public.pem"),
              "--type", "email", "--value", "test-9988@privy.io",
-             "--wallet", "0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98", "-o", os.path.join(ROOT, "ProverAdvBase2.toml")])
+             "--wallet", W1, "-o", os.path.join(ROOT, "ProverAdvBase2.toml")])
     if r.returncode != 0:
         print(r.stderr); sys.exit(1)
     with open(os.path.join(ROOT, "ProverAdvBase2.toml")) as f:
@@ -214,7 +217,7 @@ def main():
     expect_fail("attack K: identity value truncated", execute(attack, "H"), "identity value not terminated")
 
     # 11. The witness generator must refuse wallets that are not linked, including substrings /
-    #     prefixes of real ones and case variants of a case-sensitive (Solana) address.
+    #     prefixes of real ones and case variants of a case-sensitive address.
     def generator_refuses(label, wallet):
         r = run([sys.executable, os.path.join(ROOT, "scripts/gen_prover.py"), "--jwt", token,
                  "--pubkey", os.path.join(FIX, "test_es256_public.pem"),
@@ -223,14 +226,16 @@ def main():
         if r.returncode == 0:
             os.remove(os.path.join(ROOT, "ProverAdvGen.toml"))
             print(f"  FAIL {label}: generator built a witness for an unlinked wallet"); sys.exit(1)
-        if "no linked account" not in r.stderr:
+        if not any(msg in r.stderr for msg in ("no linked account", "Stellar strkey")):
             print(f"  FAIL {label}: unexpected error: {r.stderr[-300:]}"); sys.exit(1)
         print(f"  ok   {label} (generator refused)")
 
-    generator_refuses("unlinked wallet",                    "0x1111111111111111111111111111111111111111")
-    generator_refuses("prefix of a linked wallet",          "0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f")
-    generator_refuses("linked wallet with extra chars",     "0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98ab")
-    generator_refuses("solana address in different case",   "EXnVUEeELHiYynvjoQ9YhgxfMSDJC6tJm7VkFQY2b8WJ")
+    generator_refuses("unlinked Stellar wallet",             W_UNLINKED)
+    generator_refuses("prefix of a linked wallet",           W1[:-1])
+    generator_refuses("linked wallet with extra chars",      W1 + "A")
+    generator_refuses("invalid checksum",                    W1[:-1] + ("A" if W1[-1] != "A" else "B"))
+    generator_refuses("non-G strkey prefix",                 "S" + W1[1:])
+    generator_refuses("Stellar address in different case",   W1.lower())
 
     print("all adversarial checks passed")
 
