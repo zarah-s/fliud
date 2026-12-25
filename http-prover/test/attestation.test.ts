@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AttestationService } from '../src/attestation.js';
+import { AttestationService, buildProofPayload } from '../src/attestation.js';
 import { configFromEnv } from '../src/config.js';
 import { InputError } from '../src/errors.js';
 
@@ -11,13 +11,17 @@ const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(here, '..', '..', 'circuit', 'test', 'fixtures');
 const jwt = readFileSync(join(fixtures, 'sample_token.jwt'), 'utf8').trim();
 const SERVED_VERSION: number = JSON.parse(readFileSync(join(here, '..', 'circuit', 'version.json'), 'utf8')).circuitVersion;
-const pemFile = join(fixtures, 'privy_es256_public.pem');
-const WALLET = '0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98';
+const pemFile = join(fixtures, 'test_es256_public.pem');
+const WALLET = 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR';
 
 const cfg = configFromEnv({ ...process.env, PRIVY_JWKS_URL: undefined, PRIVY_PUBLIC_KEY_PEM_FILE: pemFile,
-  CIRCUIT_JSON: join(here, '..', 'circuit', 'pvium_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
+  CIRCUIT_JSON: join(here, '..', 'circuit', 'handlepay_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
   CIRCUIT_VERSION_JSON: join(here, '..', 'circuit', 'version.json'), ALLOW_HTTP_CALLBACKS: 'true', DB_PATH: ':memory:' });
-const canProve = existsSync(cfg.circuitJson) && existsSync(cfg.vkPath) && (cfg.bbBin.includes('/') ? existsSync(cfg.bbBin) : true);
+const canProve = existsSync(cfg.circuitJson)
+  && existsSync(cfg.sunspotAcirPath)
+  && !!cfg.sunspotPkPath && existsSync(cfg.sunspotPkPath)
+  && !!cfg.sunspotVkPath && existsSync(cfg.sunspotVkPath)
+  && (cfg.sunspotdBin.includes('/') ? existsSync(cfg.sunspotdBin) : true);
 
 test('bad requests fail fast without proving', async () => {
   const service = new AttestationService(cfg);
@@ -25,14 +29,24 @@ test('bad requests fail fast without proving', async () => {
     await assert.rejects(() => service.generate({ identityType: 'email', identityValue: 'x', jwt: 'not.a.jwt.at.all', wallet: WALLET }), InputError);
     await assert.rejects(() => service.generate({ identityType: 'nope' as never, identityValue: 'x', jwt, wallet: WALLET }), InputError);
     await assert.rejects(() => service.generate({ identityType: 'email', identityValue: 'other@privy.io', jwt, wallet: WALLET }), InputError);
-    assert.throws(() => service.validateRequest({ identityType: 'email', identityValue: 'x', jwt, network: 'polygon' as never }), InputError);
-    assert.doesNotThrow(() => service.validateRequest({ identityType: 'email', identityValue: 'x', jwt, network: 'SOLANA' }));
+    assert.throws(() => service.validateRequest({ identityType: 'email', identityValue: 'x', jwt, network: 'other' as never }), InputError);
+    assert.doesNotThrow(() => service.validateRequest({ identityType: 'email', identityValue: 'x', jwt, network: 'STELLAR' }));
   } finally {
     await service.close();
   }
 });
 
-test('async job delivers a real attestation to the callback', { skip: !canProve && 'bb / circuit artifacts not available' }, async () => {
+test('buildProofPayload encodes proof then public witness', () => {
+  const proof = Buffer.alloc(388, 1);
+  const publicWitness = Buffer.alloc(364, 2);
+  const encoded = buildProofPayload(proof, publicWitness);
+  const decoded = Buffer.from(encoded, 'base64');
+  assert.equal(decoded.length, 752);
+  assert.deepEqual(decoded.subarray(0, 388), proof);
+  assert.deepEqual(decoded.subarray(388), publicWitness);
+});
+
+test('async job delivers a real attestation to the callback', { skip: !canProve && 'Sunspot prover artifacts not available' }, async () => {
   const { createServer } = await import('node:http');
   const { runWebhookJob } = await import('../src/webhook.js');
   const { Outbox } = await import('../src/outbox.js');
@@ -58,7 +72,7 @@ test('async job delivers a real attestation to the callback', { skip: !canProve 
   }
 });
 
-test('a repeated callback request while proving gets the same job, not a second proving run', { skip: !canProve && 'bb / circuit artifacts not available' }, async () => {
+test('a repeated callback request while proving gets the same job, not a second proving run', { skip: !canProve && 'Sunspot prover artifacts not available' }, async () => {
   const { createServer } = await import('node:http');
   const { createApp } = await import('../src/app.js');
   const calls: string[] = [];
@@ -78,8 +92,8 @@ test('a repeated callback request while proving gets the same job, not a second 
     const a = (await first.json()) as { jobId: string; status: string };
     assert.equal(a.status, 'queued');
 
-    // Same proof, same receiver, while the first is proving (case differences do not matter).
-    const again = await post({ ...request, identityValue: 'TEST-9988@privy.io', wallet: WALLET.toLowerCase() });
+    // Same proof, same receiver, while the first is proving (email case does not matter).
+    const again = await post({ ...request, identityValue: 'TEST-9988@privy.io' });
     assert.equal(again.status, 202); // not 503, although the prover is at capacity
     const b = (await again.json()) as { jobId: string; status: string; deduplicated: boolean };
     assert.equal(b.jobId, a.jobId);
@@ -107,7 +121,7 @@ test('a repeated callback request while proving gets the same job, not a second 
   }
 });
 
-test('generates an attestation with expected shape', { skip: !canProve && 'bb / circuit artifacts not available' }, async (t) => {
+test('generates an attestation with expected shape', { skip: !canProve && 'Sunspot prover artifacts not available' }, async (t) => {
   const service = new AttestationService(cfg);
   const started = Date.now();
   const a = await service.generate({ identityType: 'email', identityValue: 'test-9988@privy.io', jwt, wallet: WALLET });
@@ -115,10 +129,18 @@ test('generates an attestation with expected shape', { skip: !canProve && 'bb / 
   assert.equal(a.issuedAt, 1789240094);
   assert.equal(a.wallet, WALLET);
   assert.equal(a.circuitVersion, SERVED_VERSION);
-  assert.equal(a.network, 'ethereum');
-  assert.equal(a.publicWitness, undefined);
-  assert.match(a.vkHash, /^0x[0-9a-f]{64}$/);
-  assert.equal(Buffer.from(a.publicInputs, 'base64').length, 11 * 32);
-  assert.ok(Buffer.from(a.proof, 'base64').length > 0);
+  assert.equal(a.network, 'stellar');
+  assert.equal(a.publicWitness, a.publicInputs);
+  assert.match(a.vkHash!, /^0x[0-9a-f]{64}$/);
+  const proof = Buffer.from(a.proof, 'base64');
+  const publicWitness = Buffer.from(a.publicWitness, 'base64');
+  const publicInputs = Buffer.from(a.publicInputs, 'base64');
+  assert.equal(publicWitness.length, 364);
+  assert.equal(publicInputs.length, 364);
+  assert.equal(proof.length, 388);
+  const payload = Buffer.from(a.proofPayload, 'base64');
+  assert.equal(payload.length, 752);
+  assert.deepEqual(payload.subarray(0, 388), proof);
+  assert.deepEqual(payload.subarray(388), publicWitness);
   await service.close();
 });

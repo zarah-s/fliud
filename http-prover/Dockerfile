@@ -30,15 +30,15 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY circuit ./circuit
 RUN yarn build
-ENV CIRCUIT_JSON=/app/circuit/pvium_identity.json VK_PATH=/app/circuit/vk WORK_DIR=/dev/shm PORT=8787 DB_PATH=/app/data/prover.db \
-    SUNSPOT_ACIR_PATH=/app/circuit/pvium_identity.sunspot.json
+ENV CIRCUIT_JSON=/app/circuit/handlepay_identity.json VK_PATH=/app/circuit/vk WORK_DIR=/dev/shm PORT=8787 DB_PATH=/app/data/prover.db \
+    SUNSPOT_ACIR_PATH=/app/circuit/handlepay_identity.sunspot.json
 # The outbox (undelivered callback jobs + their attestations) must outlive the container: mount a
 # persistent volume at /app/data (Railway: a Railway Volume; docker run: -v prover-data:/app/data).
-# Solana proving is off until the environment names its keys: SUNSPOT_PK_URL + SUNSPOT_PK_SHA256
+# Stellar proving is off until the environment names its keys: SUNSPOT_PK_URL + SUNSPOT_PK_SHA256
 # (the 2.8 GB proving key is fetched once onto the volume, under /app/data/sunspot, and re-checked
 # on every start) and SUNSPOT_VK_URL + SUNSPOT_VK_SHA256. The constraint system is compiled on the
 # first start and cached beside the key on the volume (377 MB). sunspotd then holds the key resident:
-# give the container about 8 GB of memory for Solana, 3 GB per concurrent Ethereum prove otherwise.
+# give the container about 8 GB of memory for proving.
 # Size the volume for the key, the cache, a re-fetch in progress and the outbox: 6 GB or more.
 EXPOSE 8787
 CMD ["node", "dist/server.js"]

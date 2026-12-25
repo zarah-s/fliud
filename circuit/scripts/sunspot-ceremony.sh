@@ -1,20 +1,16 @@
-#!/usr/bin/env bash
-# Groth16 trusted setup for the production Solana verifier: a phase-2 MPC ceremony over the P2ID
-# constraint system, with Reilabs' trusted-setup tool (gnark mpcsetup, bumped to the same gnark
-# Sunspot uses by sunspot-install.sh: 0.16.4 or later, see GHSA-7fx8-hmgc-82jp there). Groth16 needs a circuit-specific setup; its proving key is sound as long as ONE contributor
-# destroyed their randomness. `sunspot setup` is one party on one machine and is never used for
-# production.
+# Groth16 trusted setup for the production verifier: a phase-2 MPC ceremony over the circuit's
+# constraint system. The single-party `sunspot setup` (what sunspot-build.sh uses for sandbox) is
+# NOT a trusted setup — whoever ran it could forge proofs — so production needs a real ceremony.
+# The output is a proving key (.pk) and verifying key (.vk) bound to this circuit's compiled
+# constraint system (.ccs).
 #
-# Phase 1 (powers of tau, circuit-independent) is not run here: it is imported from the Perpetual
-# Powers of Tau (snarkjs .ptau files prepared from the PPoT ceremony's round 80, hosted by PSE;
-# hundreds of public contributors). Phase 2 (circuit-specific) is what this ceremony runs.
+# If the circuit or sunspotCircuitHash in circuit/version.json changes, the .ccs changes and the
+# ceremony must be redone for the new circuit version.
 #
-# Coordinator:
-#   sunspot-ceremony.sh phase1 [--power N]    download + convert the ptau file (power from the CCS)
-#   sunspot-ceremony.sh init                  start phase 2 for the CCS; records the drand beacon
-#   sunspot-ceremony.sh verify PREV NEXT      check one contribution against the file it was made from
-#   sunspot-ceremony.sh finish C1 C2 [...]    verify the whole chain, extract production/pvium_identity.{pk,vk}
-# Each contributor, on their own machine (only the tool and the file they are sent):
+# This wraps `sunspot setup --ceremony ...` into an operator runbook (one shell = one
+# contribution). Read it before using it; for mainnet, run it on an airgapped machine and pin the
+# toolchain commit hashes to values you have audited.
+#
 #   sunspot-ceremony.sh contribute FILE       writes FILE.<timestamp>; send it back, publish its hash
 #
 # The coordinator sends contributor k the file contributor k-1 returned, verifies each one as it
@@ -28,11 +24,11 @@ set -euo pipefail
 
 usage() { sed -n '2,27p' "$0"; exit 2; }
 CIRCUIT=$(cd "$(dirname "$0")/.." && pwd)
-NAME=pvium_identity
+NAME=handlepay_identity
 OUT=$CIRCUIT/target/sunspot
 PROD=$OUT/production
 CEREMONY=$PROD/ceremony
-PTAU_DIR=${P2ID_TOOLS_DIR:-$CIRCUIT/../.tools}/ptau
+PTAU_DIR=${HANDLEPAY_TOOLS_DIR:-$CIRCUIT/../.tools}/ptau
 TS=${TRUSTED_SETUP_BIN:-trusted-setup}
 command -v "$TS" >/dev/null || { echo "trusted-setup not on PATH: source .tools/env.sh" >&2; exit 1; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }

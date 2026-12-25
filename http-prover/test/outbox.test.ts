@@ -24,12 +24,12 @@ async function flakyReceiver(failures: number) {
 }
 
 test('outbox rows survive across instances (a restart) and are delivered by the dispatcher', async () => {
-  const dbPath = join(mkdtempSync(join(tmpdir(), 'pvium-outbox-')), 'prover.db');
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'handlepay-outbox-')), 'prover.db');
   const hook = await flakyReceiver(0);
   try {
     // "Before the restart": a job was proven and stored, delivery never happened.
     const first = new Outbox(dbPath);
-    first.insert({ jobId: 'j1', callbackUrl: hook.url, body: JSON.stringify({ jobId: 'j1', status: 'ok' }), identityType: 'email', identityValue: 'a@b.c', wallet: '0x1' });
+    first.insert({ jobId: 'j1', callbackUrl: hook.url, body: JSON.stringify({ jobId: 'j1', status: 'ok' }), identityType: 'email', identityValue: 'a@b.c', wallet: 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR' });
     first.close();
 
     // "After the restart": a fresh Outbox on the same file; the dispatcher's first tick delivers it.

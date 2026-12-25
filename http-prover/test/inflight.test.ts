@@ -3,25 +3,26 @@ import assert from 'node:assert/strict';
 import { InFlightJobs } from '../src/inflight.js';
 
 const url = (s = 'https://api.example.com/proofs/callback?secret=abc') => new URL(s);
-const req = { identityType: 'email', identityValue: 'User@Example.com', wallet: '0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98' };
+const W1 = 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR';
+const W2 = 'GBQA5BHKSNSCC74YNPUPBGDQQGREXHPLI2HWH3ECE3H44P7FYZCGJINM';
+const req = { identityType: 'email', identityValue: 'User@Example.com', wallet: W1 };
 
 test('the key identifies the proof and its receiver, not the token or letter case', () => {
   const k = InFlightJobs.key(req, url());
-  assert.equal(InFlightJobs.key({ ...req, identityValue: 'user@example.com', wallet: req.wallet.toLowerCase() }, url()), k);
+  assert.equal(InFlightJobs.key({ ...req, identityValue: 'user@example.com' }, url()), k);
   assert.equal(InFlightJobs.key({ ...req, jwt: 'a-newer-token' } as typeof req, url()), k);
   assert.notEqual(InFlightJobs.key({ ...req, identityValue: 'other@example.com' }, url()), k);
   assert.notEqual(InFlightJobs.key({ ...req, identityType: 'google_oauth' }, url()), k);
-  assert.notEqual(InFlightJobs.key({ ...req, network: 'solana' }, url()), k);
-  assert.equal(InFlightJobs.key({ ...req, network: 'SOLANA' }, url()), InFlightJobs.key({ ...req, network: 'solana' }, url()));
-  assert.notEqual(InFlightJobs.key({ ...req, wallet: '0x899BA183F2c55BF9C627D9Af2984fbdED2E64311' }, url()), k);
+  assert.equal(InFlightJobs.key({ ...req, network: 'STELLAR' }, url()), k);
+  assert.notEqual(InFlightJobs.key({ ...req, wallet: W2 }, url()), k);
   assert.notEqual(InFlightJobs.key({ ...req, wallet: undefined }, url()), k);
   // a different receiver must get its own job, or it would never be called back
   assert.notEqual(InFlightJobs.key(req, url('https://other.example.com/hook')), k);
 });
 
 test('case-sensitive values stay distinct, and fields cannot be shifted into each other', () => {
-  const sol = { identityType: 'wallet', identityValue: 'EXnVUEeELHiYynvjoQ9YhgxfMSDJC6tJm7VkFQY2b8Wj' };
-  assert.notEqual(InFlightJobs.key(sol, url()), InFlightJobs.key({ ...sol, identityValue: sol.identityValue.toLowerCase() }, url()));
+  const stellar = { identityType: 'wallet', identityValue: W2 };
+  assert.notEqual(InFlightJobs.key(stellar, url()), InFlightJobs.key({ ...stellar, identityValue: stellar.identityValue.toLowerCase() }, url()));
   assert.notEqual(InFlightJobs.key({ identityType: 'phone', identityValue: '+1555', wallet: 'ab' }, url()), InFlightJobs.key({ identityType: 'phone', identityValue: '+1555a', wallet: 'b' }, url()));
 });
 

@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Install the Solana proof toolchain from source, pinned, into <repo>/.tools (gitignored):
-#   - Sunspot: Noir ACIR -> gnark Groth16 (BN254) -> Solana verifier program
+# Install the Sunspot proof toolchain from source, pinned, into <repo>/.tools (gitignored):
+#   - Sunspot: Noir ACIR -> gnark Groth16 (BN254) proving and verifying keys
 #   - Reilabs trusted-setup: Groth16 phase-2 ceremony coordinator for gnark circuits
 # Nothing is written outside the repo except what `go build` needs, and Go's caches are kept under
 # .tools too. Afterwards: `source .tools/env.sh` puts both tools and the matching nargo on PATH.
 #
-# Prerequisites (not installed here): Go >= 1.24 (gnark needs 1.26.8; GOTOOLCHAIN=auto fetches it into
-# .tools), a Rust toolchain, the Solana CLI (cargo build-sbf),
-# and nargo 1.0.0-beta.22, the Noir release Sunspot pins (`noirup -v 1.0.0-beta.22`; the EVM path
-# uses a newer nargo, both can be installed side by side as ~/.nargo/bin/nargo-<version>).
+# Prerequisites (not installed here): Go >= 1.24 (gnark needs 1.26.8; GOTOOLCHAIN=auto fetches it
+# into .tools), a Rust toolchain, and nargo 1.0.0-beta.22, the Noir release Sunspot pins
+# (`noirup -v 1.0.0-beta.22`; install it next to the default binary as ~/.nargo/bin/nargo-1.0.0-beta.22).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-TOOLS=${P2ID_TOOLS_DIR:-$ROOT/.tools}
+TOOLS=${HANDLEPAY_TOOLS_DIR:-$ROOT/.tools}
 SUNSPOT_REPO=https://github.com/reilabs/sunspot.git
 SUNSPOT_COMMIT=0a9f7d01070cfb8b34cbfa77e4782e18adacc096 # 2026-10-06, after the HashCloak audit
 TRUSTED_SETUP_REPO=https://github.com/reilabs/trusted-setup.git
@@ -20,8 +19,8 @@ TRUSTED_SETUP_COMMIT=c31d1ff5970fe3fdcdc896056c7fe53fdbad0a1f # 2026-06-22, gnar
 NOIR_VERSION=1.0.0-beta.22
 # Both upstreams pin gnark 0.14.0, which is open to GHSA-7fx8-hmgc-82jp: the emulated P-256 scalar
 # multiplication never checked that the prover's hinted point is on the curve, so an ES256 signature,
-# and with it a P2ID proof, can be forged. Fixed in gnark 0.16.4 by adding constraints; the bump is
-# applied to both modules after checkout, and every key made with the old gnark is void (the fix is
+# and with it a HandlePay proof, can be forged. Fixed in gnark 0.16.4 by adding constraints; the bump
+# is applied to both modules after checkout, and every key made with the old gnark is void (the fix is
 # in the constraint system, not the library). gnark-crypto is the pseudo-version gnark 0.16.4 requires.
 GNARK_VERSION=v0.16.4
 GNARK_CRYPTO_VERSION=v0.21.1-0.20260913224755-1409fe592052
@@ -32,7 +31,6 @@ mkdir -p "$TOOLS" "$GOMODCACHE" "$GOCACHE"
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing: $1 ($2)" >&2; exit 1; }; }
 need go "https://go.dev/dl, 1.24 or newer"
 need cargo "https://rustup.rs"
-need cargo-build-sbf "Solana CLI: https://solana.com/docs/intro/installation"
 
 nargo_bin=""
 for candidate in "$HOME/.nargo/bin/nargo-$NOIR_VERSION" "$(command -v nargo || true)"; do
@@ -66,18 +64,26 @@ bump_gnark() { # dir
 
 checkout sunspot "$SUNSPOT_REPO" "$SUNSPOT_COMMIT"
 bump_gnark "$TOOLS/sunspot/go"
-# Our own small programs are built inside Sunspot's module so they read its files with the same
-# gnark: ccsinfo (size of a constraint system, decides the powers-of-tau file), keyraw (re-encode a
-# ceremony key in the raw form Sunspot's verifier generator reads) and sunspotd (the resident
-# prover the http-prover runs; its source lives with the service, which also builds it in its image).
+# Small local programs built inside Sunspot's module so they read its files with the same gnark:
+# ccsinfo reports the constraint-system size and keyraw re-encodes a ceremony key for Sunspot.
 for tool in ccsinfo keyraw; do
   mkdir -p "$TOOLS/sunspot/go/cmd/$tool"
   cp "$ROOT/circuit/scripts/sunspot-tools/$tool/main.go" "$TOOLS/sunspot/go/cmd/$tool/main.go"
 done
-mkdir -p "$TOOLS/sunspot/go/cmd/sunspotd"
-cp "$ROOT/http-prover/sunspotd/main.go" "$TOOLS/sunspot/go/cmd/sunspotd/main.go"
 (cd "$TOOLS/sunspot/go" && go build -o sunspot ./cmd/sunspot && go build -o ccsinfo ./cmd/ccsinfo \
-  && go build -o keyraw ./cmd/keyraw && go build -o sunspotd ./cmd/sunspotd)
+  && go build -o keyraw ./cmd/keyraw)
+
+# The resident prover is optional here; its source ships with the HTTP prover image. Build it when
+# present so a local .tools/env.sh can point SUNSPOTD_BIN at it.
+sunspotd="$TOOLS/sunspot/go/sunspotd"
+if [ -f "$ROOT/http-prover/sunspotd/main.go" ]; then
+  mkdir -p "$TOOLS/sunspot/go/cmd/sunspotd"
+  cp "$ROOT/http-prover/sunspotd/main.go" "$TOOLS/sunspot/go/cmd/sunspotd/main.go"
+  (cd "$TOOLS/sunspot/go" && go build -o sunspotd ./cmd/sunspotd)
+else
+  rm -f "$sunspotd"
+  echo "note: http-prover/sunspotd/main.go is absent; SUNSPOTD_BIN must be supplied separately"
+fi
 
 checkout trusted-setup "$TRUSTED_SETUP_REPO" "$TRUSTED_SETUP_COMMIT"
 bump_gnark "$TOOLS/trusted-setup"
@@ -118,20 +124,17 @@ EOF_GO
 
 cat > "$TOOLS/env.sh" <<EOF
 # Generated by circuit/scripts/sunspot-install.sh. \`source\` it before the sunspot-*.sh scripts.
-export P2ID_TOOLS_DIR="$TOOLS"
+export HANDLEPAY_TOOLS_DIR="$TOOLS"
 export PATH="$TOOLS/sunspot/go:$TOOLS/trusted-setup:\$PATH"
-# sunspot deploy builds this crate (the Groth16 verifier program) with the verifying key baked in.
-export GNARK_VERIFIER_BIN="$TOOLS/sunspot/gnark-solana/crates/verifier-bin"
-# The nargo release whose ACIR Sunspot reads; the EVM path keeps its own newer nargo.
+# The nargo release whose ACIR Sunspot reads.
 export NARGO_SUNSPOT="$nargo_bin"
 export SUNSPOT_BIN="$TOOLS/sunspot/go/sunspot"
 export CCSINFO_BIN="$TOOLS/sunspot/go/ccsinfo"
 export KEYRAW_BIN="$TOOLS/sunspot/go/keyraw"
-# The resident prover for http-prover (SUNSPOTD_BIN in its .env).
-export SUNSPOTD_BIN="$TOOLS/sunspot/go/sunspotd"
+$( [ -x "$sunspotd" ] && echo "export SUNSPOTD_BIN=\"$sunspotd\"" || echo "# SUNSPOTD_BIN is not set: http-prover/sunspotd/main.go is absent" )
 EOF
 
-echo "sunspot, ccsinfo, keyraw, sunspotd built in $TOOLS/sunspot/go"
+echo "sunspot, ccsinfo and keyraw built in $TOOLS/sunspot/go"
 echo "trusted-setup built"
 echo "nargo $NOIR_VERSION at $nargo_bin"
 echo

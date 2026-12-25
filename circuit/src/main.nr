@@ -1,4 +1,4 @@
-//! Pvium identity circuit.
+//! HandlePay identity circuit.
 //!
 //! Proves that a Privy identity token (ES256 JWT), signed by the P-256 key
 //! `(signer_x, signer_y)`, contains a linked account of a given `identity_type`
@@ -12,19 +12,19 @@
 //! can state "identity X and wallet W belong to the same Privy user". Leave
 //! `wallet_value_len = 0` to skip it; `wallet_hash` is then zero.
 //!
-//! The public input `wallet` is the EVM address of that wallet account. It is not trusted: the
-//! circuit decodes the `0x…` hex address it read out of the signed token and asserts it equals
-//! `wallet`, so the address a verifier pays is exactly the one Privy linked. For a non-EVM
-//! wallet (base58) or no wallet slot, `wallet` must be zero and only `wallet_hash` identifies it.
+//! The public input `wallet` is a reserved field pinned to zero: Stellar wallets are
+//! identified by `wallet_hash`, not by a raw address field. A `wallet` linked account must
+//! be a Stellar public strkey (`G` followed by 55 RFC 4648 base32 characters), so a proof
+//! cannot bind a non-Stellar wallet.
 //!
-//! Public inputs:  identity_type, wallet
+//! Public inputs:  identity_type, wallet (reserved, zero)
 //! Public outputs: signer_x (hi, lo), signer_y (hi, lo), iat, identity_hash (hi, lo),
 //!                 wallet_hash (hi, lo)
 //!
 //! `identity_hash = sha256(HASH_PREFIX || identity_type as u8 || value)` where `value`
-//! is the linked-account value, ASCII-lowercased for case-insensitive types and for EVM
-//! (`0x…`) wallet addresses. `wallet_hash` uses the same formula with type `wallet`. The
-//! prefix domain-separates this commitment from any other SHA-256 use of the same bytes.
+//! is the linked-account value, ASCII-lowercased for case-insensitive types. `wallet_hash`
+//! uses the same formula with type `wallet`. The prefix domain-separates this commitment
+//! from any other SHA-256 use of the same bytes.
 
 mod bytes;
 mod identity;
@@ -54,18 +54,17 @@ global MAX_SIGNING_LEN: u32 = MAX_HEADER_B64_LEN + 1 + MAX_B64_LEN;
 global MAX_VALUE_LEN: u32 = 128;
 /// Unix timestamps are 10 digits until the year 2286.
 global TS_DIGITS: u32 = 10;
-/// Domain-separation prefix for `identity_hash`. Named per hash formula; it does not change with
-/// address-scheme or circuit versions, so proofs never need regenerating for a vault change.
-global HASH_PREFIX: [u8; 16] = "p2id.identity.v1".as_bytes();
+/// Domain-separation prefix for `identity_hash`.
+global HASH_PREFIX: [u8; 21] = "handlepay.identity.v1".as_bytes();
 
 // JSON fragments. Top-level claims use plain quotes; linked_accounts is a
 // JSON-encoded string inside the payload, so its quotes are escaped (`\"`).
 global IAT_KEY: [u8; 6] = "\"iat\":".as_bytes();
-/// `"linked_accounts":"` — the top-level key whose string value holds the account array.
+/// `"linked_accounts":"` - the top-level key whose string value holds the account array.
 global LINKED_ACCOUNTS_KEY: [u8; 19] = "\"linked_accounts\":\"".as_bytes();
 /// `\"type\":\"`
 global TYPE_KEY_ESC: [u8; 11] = "\\\"type\\\":\\\"".as_bytes();
-/// `\":\"` — separator between an escaped key and an escaped string value
+/// `\":\"` - separator between an escaped key and an escaped string value
 global KEY_VALUE_SEP_ESC: [u8; 5] = "\\\":\\\"".as_bytes();
 
 pub struct PublicOutputs {
@@ -129,8 +128,7 @@ fn main(
     // --- public inputs -----------------------------------------------------------
     // See `identity.nr` for ids.
     identity_type: pub u8,
-    // EVM address of the wallet slot's account, as a 160-bit field; asserted against the
-    // address decoded from the token. Zero when the slot is unused or the wallet is not `0x…`.
+    // Reserved public input: must be zero. Stellar wallets are bound by `wallet_hash`.
     wallet: pub Field,
 ) -> pub PublicOutputs {
 
@@ -220,7 +218,7 @@ fn main(
     )
         .hash;
     let has_wallet = wallet_value_len != 0;
-    let wallet_acct = prove_account(
+    let wallet_hash = prove_account(
         payload,
         payload_len,
         in_string,
@@ -235,21 +233,11 @@ fn main(
         },
         identity::WALLET,
         has_wallet,
-    );
-    let wallet_hash = wallet_acct.hash;
+    )
+        .hash;
 
-    // ---- 5. Bind the public `wallet` address to the wallet account read from the token -----
-    // For an EVM wallet the value is "0x" + 40 hex chars (already lowercased); decode it and
-    // require equality. Otherwise `wallet` must be zero. The verifier can therefore pay
-    // `wallet` directly, and cross-check it against `wallet_hash` with the same formula.
-    let is_evm = has_wallet & wallet_acct.evm_hex;
-    assert(!is_evm | (wallet_acct.value_len == EVM_ADDRESS_LEN), "EVM wallet must be 0x + 40 hex chars");
-    let mut decoded: Field = 0;
-    for k in 0..40 {
-        decoded = decoded * 16 + hex_digit(wallet_acct.value[2 + k], is_evm);
-    }
-    let expected_wallet = if is_evm { decoded } else { 0 };
-    assert(wallet == expected_wallet, "wallet does not match the wallet account in the token");
+    // ---- 5. Reserved public input ------------------------------------------------
+    assert(wallet == 0, "wallet public input must be zero on Stellar");
 
     let (signer_x_hi, signer_x_lo) = pack_hash(signer_x);
     let (signer_y_hi, signer_y_lo) = pack_hash(signer_y);
@@ -268,18 +256,13 @@ fn main(
     }
 }
 
-/// Length of an EVM address as Privy stores it: "0x" + 40 hex chars.
-global EVM_ADDRESS_LEN: u32 = 42;
+/// Length of a Stellar public strkey: 'G' + 55 RFC 4648 base32 characters.
+global STELLAR_ADDRESS_LEN: u32 = 56;
 
 /// What `prove_account` established about one linked account.
 struct ProvenAccount {
     /// sha256(HASH_PREFIX || identity_type || normalize(value)), or zero when disabled.
     hash: [u8; 32],
-    /// normalize(value), zero-padded to MAX_VALUE_LEN.
-    value: [u8; MAX_VALUE_LEN],
-    value_len: u32,
-    /// The value starts with "0x" (an EVM hex address).
-    evm_hex: bool,
 }
 
 /// Check that `a` points at a flat account object of source `a.source` (able to prove
@@ -375,46 +358,34 @@ fn prove_account<let N: u32>(
     assert(off | (read_at(payload, value_close + 1, enabled) == QUOTE), "identity value not terminated");
     assert(off | (value_close + 1 < acct_end), "value outside account object");
 
+    // A `wallet` identity (including the second slot's wallet_hash) must be a Stellar
+    // public strkey. Reject non-Stellar wallet formats in-circuit, before hashing.
+    let is_wallet = enabled & (identity_type == identity::WALLET);
+    assert(!is_wallet | (value_len == STELLAR_ADDRESS_LEN), "wallet must be a Stellar strkey");
+    let first = read_at(payload, value_start, is_wallet);
+    assert(!is_wallet | (first == 71), "Stellar strkey must start with 'G'");
+
     // sha256(HASH_PREFIX || identity_type || normalize(value))
     let prefix_len = HASH_PREFIX.len() + 1;
-    let mut preimage: [u8; 16 + 1 + MAX_VALUE_LEN] = [0; 16 + 1 + MAX_VALUE_LEN];
+    let mut preimage: [u8; 21 + 1 + MAX_VALUE_LEN] = [0; 21 + 1 + MAX_VALUE_LEN];
     for k in 0..HASH_PREFIX.len() {
         preimage[k] = HASH_PREFIX[k];
     }
     preimage[HASH_PREFIX.len()] = identity_type;
-    // EVM addresses are hex, so `0x…` wallet values are lowercased. Base58 (Solana) never
-    // starts with '0', so this cannot misfire on a case-sensitive address.
-    let two = enabled & (value_len >= 2);
-    let evm_hex = (read_at(payload, value_start, two) == 48) & (read_at(payload, value_start + 1, two) == 120);
-    let lower = spec.case_insensitive | (evm_hex & (identity_type == identity::WALLET));
-    let mut value: [u8; MAX_VALUE_LEN] = [0; MAX_VALUE_LEN];
     for k in 0..MAX_VALUE_LEN {
         let on = enabled & (k < value_len);
         let b = read_at(payload, value_start + k, on);
         // A backslash would mean the "value" spans an escaped quote into the next member.
         assert(!(on & (b == BACKSLASH)), "identity value contains a backslash");
-        let nb = if lower { to_lower(b) } else { b };
+        let b32 = is_wallet & on & (k > 0);
+        let upper = (b >= 65) & (b <= 90);
+        let digits = (b >= 50) & (b <= 55);
+        assert(!b32 | upper | digits, "invalid character in Stellar strkey");
+        let nb = if spec.case_insensitive { to_lower(b) } else { b };
         preimage[prefix_len + k] = nb;
-        value[k] = nb;
     }
     let h = sha256_var(preimage, prefix_len + value_len);
-    ProvenAccount { hash: if enabled { h } else { [0; 32] }, value, value_len, evm_hex: enabled & evm_hex }
-}
-
-/// Value of a lowercase hex digit. When `on`, a byte that is not `0-9a-f` fails the proof;
-/// when off, returns 0 without checking.
-fn hex_digit(b: u8, on: bool) -> Field {
-    let num = (b >= 48) & (b <= 57);
-    let alpha = (b >= 97) & (b <= 102);
-    assert(!on | num | alpha, "invalid hex digit in wallet address");
-    let f = b as Field;
-    if num {
-        f - 48
-    } else if alpha {
-        f - 87
-    } else {
-        0
-    }
+    ProvenAccount { hash: if enabled { h } else { [0; 32] } }
 }
 
 /// Read a top-level numeric claim `"<key>":<10 digits>` followed by `,` or `}`.

@@ -14,11 +14,14 @@ const here = dirname(fileURLToPath(import.meta.url));
 const circuitDir = join(here, '..', '..', 'circuit');
 const fixtures = join(circuitDir, 'test', 'fixtures');
 const jwt = readFileSync(join(fixtures, 'sample_token.jwt'), 'utf8').trim();
-const pemFile = join(fixtures, 'privy_es256_public.pem');
+const pemFile = join(fixtures, 'test_es256_public.pem');
+const W1 = 'GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR';
+const W2 = 'GBQA5BHKSNSCC74YNPUPBGDQQGREXHPLI2HWH3ECE3H44P7FYZCGJINM';
+const W3 = 'GD3FY4HKO34Y3FKWSRTVMWNHHVJH3N3LDNKRCG26LPFQC6XUTFAXTI4V';
 
 /** Reference output from the Python witness generator, for the same request. */
 function pythonToml(type: string, value: string, wallet?: string, token = jwt, pem = pemFile): string {
-  const out = join(process.env.TMPDIR ?? '/tmp', `pvium-parity-${process.pid}.toml`);
+  const out = join(process.env.TMPDIR ?? '/tmp', `handlepay-parity-${process.pid}.toml`);
   const args = ['scripts/gen_prover.py', '--jwt', token, '--pubkey', pem, '--type', type, '--value', value, '-o', out];
   if (wallet) args.push('--wallet', wallet);
   execFileSync('python3', args, { cwd: circuitDir, stdio: 'pipe' });
@@ -33,10 +36,10 @@ async function tsToml(type: IdentityTypeName, value: string, wallet?: string) {
 }
 
 for (const [type, value, wallet] of [
-  ['email', 'test-9988@privy.io', '0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f98'],
-  ['github_oauth', 'dephizee', 'EXnVUEeELHiYynvjoQ9YhgxfMSDJC6tJm7VkFQY2b8Wj'],
+  ['email', 'test-9988@privy.io', W1],
+  ['github_oauth', 'dephizee', W2],
   ['email', 'test-9988@privy.io', undefined],
-  ['wallet', '0x899BA183F2c55BF9C627D9Af2984fbdED2E64311', '0xdA90b3C11F5AA8698F5D9356f29541D46E32840d'],
+  ['wallet', W3, W1],
 ] as const) {
   test(`witness matches gen_prover.py byte for byte: ${type} ${value} ${wallet ?? '(no wallet)'}`, async () => {
     const { toml, iat } = await tsToml(type, value, wallet);
@@ -54,15 +57,19 @@ test('rejects an identity or wallet that is not linked, before any proving', asy
     (e: unknown) => e instanceof InputError && /no linked account/.test(e.message),
   );
   await assert.rejects(
-    async () => buildWitness({ token, signer, identityType: 'email', identityValue: 'test-9988@privy.io', wallet: '0xA01b6E60D51eDB3fEB9f86a62b846f4F90070f' }, sig),
-    (e: unknown) => e instanceof InputError && /no linked account/.test(e.message),
+    async () => buildWitness({ token, signer, identityType: 'email', identityValue: 'test-9988@privy.io', wallet: W1.slice(0, -1) }, sig),
+    (e: unknown) => e instanceof InputError && /Stellar public address/.test(e.message),
+  );
+  await assert.rejects(
+    async () => buildWitness({ token, signer, identityType: 'email', identityValue: 'test-9988@privy.io', wallet: 'G' + 'A'.repeat(55) }, sig),
+    (e: unknown) => e instanceof InputError && /Stellar public address/.test(e.message),
   );
 });
 
 test('rejects a token signed by an untrusted key with 401', async () => {
   const token = parseToken(jwt);
   await assert.rejects(
-    () => authenticate(token, { pemFile: join(fixtures, 'test_es256_public.pem') }),
+    () => authenticate(token, { pemFile: join(fixtures, 'privy_es256_public.pem') }),
     (e: unknown) => e instanceof InputError && e.status === 401,
   );
 });
@@ -79,7 +86,7 @@ test('low-s normalisation is idempotent and keeps r', () => {
 // must pick the same source and emit identical witnesses for each (dummy tokens, test key).
 const testPem = join(fixtures, 'test_es256_public.pem');
 const DUMMY_EMAIL = 'Dummy.User@Example.com';
-const DUMMY_WALLET = '0x1111111111111111111111111111111111111111';
+const DUMMY_WALLET = 'GCVMJJXNF33QCBIE7R7D6LFUP5WKWVTRBJ3MM5KBTTW6VC5RIXRJOGG6';
 function dummyToken(accounts: object[]): string {
   const payload = JSON.parse(readFileSync(join(fixtures, 'sample_payload.json'), 'utf8'));
   payload.linked_accounts = JSON.stringify(accounts);

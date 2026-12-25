@@ -13,8 +13,8 @@ FIX = os.path.join(HERE, "fixtures")
 NODE = os.environ.get("NODE", "node")
 
 EMAIL = "Dummy.User@Example.com"  # mixed case: every source must lowercase it the same way
-WALLET = "0x1111111111111111111111111111111111111111"
-PREFIX = b"p2id.identity.v1"
+WALLET = "GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR"
+PREFIX = b"handlepay.identity.v1"
 
 # Account objects shaped like Privy's linked_accounts entries for each source.
 ACCOUNTS = {
@@ -28,7 +28,7 @@ ACCOUNTS = {
     "github_oauth": {"type": "github_oauth", "subject": "42", "username": "dummyuser",
                      "email": EMAIL, "verified_at": 1789000000},
 }
-WALLET_ACCOUNT = {"type": "wallet", "address": WALLET, "chain_type": "ethereum", "verified_at": 1789000000}
+WALLET_ACCOUNT = {"type": "wallet", "address": WALLET, "chain_type": "stellar", "verified_at": 1789000000}
 SOURCE_ID = {"email": 0, "google_oauth": 2, "linkedin_oauth": 6, "apple_oauth": 7, "github_oauth": 5}
 
 
@@ -86,9 +86,11 @@ def execute(toml: str, name: str) -> str:
 def solved_identity_hash(output: str) -> int:
     if "successfully solved" not in output:
         return -1
-    hi = int(re.search(r"identity_hash_hi: (0x[0-9a-f]+)", output).group(1), 16)
-    lo = int(re.search(r"identity_hash_lo: (0x[0-9a-f]+)", output).group(1), 16)
-    return (hi << 128) | lo
+    m = re.search(r"Circuit output: Struct\(\{([^}]*)\}\)", output)
+    if not m:
+        return -1
+    fields = {k: int(v) for k, v in re.findall(r'"(\w+)": Field\((\d+)\)', m.group(1))}
+    return (fields["identity_hash_hi"] << 128) | fields["identity_hash_lo"]
 
 
 def fail(msg, output=""):

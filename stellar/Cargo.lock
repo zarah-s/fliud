@@ -815,6 +815,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "handlepay-batch"
+version = "0.0.0"
+dependencies = [
+ "handlepay-policy",
+ "handlepay-router",
+ "handlepay-test-fixtures",
+ "handlepay-types",
+ "handlepay-vault",
+ "handlepay-verifier",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "handlepay-policy"
 version = "0.0.0"
 dependencies = [
@@ -826,9 +839,15 @@ dependencies = [
 name = "handlepay-router"
 version = "0.0.0"
 dependencies = [
+ "handlepay-policy",
  "handlepay-types",
+ "num-bigint",
  "soroban-sdk",
 ]
+
+[[package]]
+name = "handlepay-test-fixtures"
+version = "0.0.0"
 
 [[package]]
 name = "handlepay-types"
@@ -841,8 +860,11 @@ dependencies = [
 name = "handlepay-vault"
 version = "0.0.0"
 dependencies = [
+ "handlepay-policy",
  "handlepay-router",
+ "handlepay-test-fixtures",
  "handlepay-types",
+ "handlepay-verifier",
  "soroban-sdk",
 ]
 
@@ -850,6 +872,7 @@ dependencies = [
 name = "handlepay-verifier"
 version = "0.0.0"
 dependencies = [
+ "handlepay-test-fixtures",
  "handlepay-types",
  "soroban-sdk",
 ]

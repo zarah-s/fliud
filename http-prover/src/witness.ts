@@ -124,6 +124,9 @@ export function buildWitness(req: WitnessRequest, lowSSignature: Buffer): BuiltW
   const { token, signer } = req;
   const spec = TYPES[req.identityType];
   if (!spec) throw new InputError(`unknown identity type "${req.identityType}"`);
+  if (req.identityType === 'wallet' && !isStellarAddress(req.identityValue)) {
+    throw new InputError('wallet identity must be a Stellar public address (G...)');
+  }
   const value = Buffer.from(req.identityValue, 'utf8');
   if (value.length < 1 || value.length > LIMITS.MAX_VALUE_LEN) throw new InputError('identity value length out of range');
   if (token.headerB64.length > LIMITS.MAX_HEADER_B64_LEN || token.payloadB64.length > LIMITS.MAX_B64_LEN) {
@@ -141,9 +144,9 @@ export function buildWitness(req: WitnessRequest, lowSSignature: Buffer): BuiltW
   const acct = locateIdentity(payload, laValueStart, laEnd, req.identityType, req.identityValue);
 
   let wallet: [number, number, number, number, number] = [0, 0, 0, 0, 0];
-  if (req.wallet) {
+  if (req.wallet !== undefined) {
+    if (!isStellarAddress(req.wallet)) throw new InputError('wallet must be a Stellar public address (G...)');
     const w = Buffer.from(req.wallet, 'utf8');
-    if (w.length < 1 || w.length > LIMITS.MAX_VALUE_LEN) throw new InputError('wallet length out of range');
     const ref = locateAccount(payload, laValueStart, laEnd, 'wallet', TYPES.wallet.key, req.wallet);
     if (!ref) throw new InputError(`no linked account with type=wallet and address=${req.wallet}`);
     wallet = [ref.acctStart, ref.acctEnd, ref.typeIdx, ref.valueIdx, w.length];
@@ -176,17 +179,28 @@ export function buildWitness(req: WitnessRequest, lowSSignature: Buffer): BuiltW
     wallet_value_idx: String(wallet[3]),
     wallet_value_len: String(wallet[4]),
     identity_type: String(spec.id),
-    // Public `wallet` input: the EVM address as a field, which the circuit checks against the
-    // 0x-hex value it reads from the token. Zero for base58 wallets or no wallet slot.
-    wallet: walletField(req.wallet),
+    // Reserved public input, pinned to zero on Stellar: wallets bind via `wallet_hash`.
+    wallet: '0',
   };
   return { inputs, iat };
 }
 
-function walletField(wallet: string | undefined): string {
-  if (wallet === undefined || !wallet.toLowerCase().startsWith('0x')) return '0x0';
-  if (!/^0x[0-9a-fA-F]{40}$/.test(wallet)) throw new InputError('EVM wallet must be 0x + 40 hex chars');
-  return '0x' + BigInt(wallet).toString(16);
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/** Strict Stellar public strkey: 'G' + 55 base32 chars + valid CRC16-XModem checksum. */
+function isStellarAddress(s: string): boolean {
+  if (s.length !== 56 || s[0] !== 'G' || [...s].some((c) => !B32.includes(c))) return false;
+  let bits = '';
+  for (const c of s) bits += B32.indexOf(c).toString(2).padStart(5, '0');
+  const data = Buffer.from(Array.from({ length: 35 }, (_, i) => parseInt(bits.slice(i * 8, i * 8 + 8), 2)));
+  if (data[0] !== 48) return false;
+  let crc = 0;
+  for (const b of data.subarray(0, 33)) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  // Stellar strkey checksum is CRC16-XModem in little-endian byte order.
+  return crc === data.readUInt16LE(33);
 }
 
 /** Render inputs exactly as circuit/scripts/gen_prover.py writes Prover.toml (used for parity tests). */

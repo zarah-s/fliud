@@ -73,7 +73,7 @@ export class SunspotDaemon {
 
   private spawnDaemon(): Promise<SunspotdReady> {
     const { sunspotdBin, sunspotAcirPath, sunspotPkPath, workDir } = this.cfg;
-    if (!sunspotPkPath) return Promise.reject(new Error('Solana proving is not configured (SUNSPOT_PK_PATH or SUNSPOT_PK_URL)'));
+    if (!sunspotPkPath) return Promise.reject(new Error('Stellar proving is not configured (SUNSPOT_PK_PATH or SUNSPOT_PK_URL)'));
     let ccs: string;
     try { ccs = sunspotCcsPath(this.cfg); } catch (e) { return Promise.reject(e as Error); }
     const args = ['--acir', sunspotAcirPath, '--pk', sunspotPkPath, '--ccs', ccs, '--work', workDir];

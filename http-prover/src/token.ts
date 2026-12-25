@@ -97,7 +97,7 @@ export async function authenticate(token: ParsedToken, source: SignerSource): Pr
 const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 
 /**
- * ECDSA signatures are malleable: (r, s) and (r, n - s) are both valid. Barretenberg's in-circuit
+ * ECDSA signatures are malleable: (r, s) and (r, n - s) are both valid. The Noir in-circuit
  * verifier accepts only low-s, and JWT signers do not normalise, so every prover must do this.
  */
 export function normalizeLowS(sig: Buffer): Buffer {

@@ -9,8 +9,11 @@ import type { SignerSource } from './token.js';
 
 export interface CircuitVersion {
   circuitVersion: number;
+  /** sha256 of the legacy Barretenberg vk artifact (unused on Stellar, pinned for artifact integrity). */
   vkSha256: string;
-  /** nargo's `hash` of the Ethereum artifact the vk was generated from. */
+  /** sha256 of the raw gnark Sunspot vk deployed in handlepay-verifier; reported as attestation vkHash. */
+  sunspotVkSha256: string;
+  /** nargo's `hash` of the circuit artifact the vk was generated from. */
   circuitHash: string;
   /** nargo's `hash` of the Sunspot (Noir beta.22) artifact the Groth16 keys were generated from. */
   sunspotCircuitHash: string;
@@ -37,7 +40,7 @@ export interface ProverConfig {
    * start. Unset: cached next to the proving key, named after the ACIR's hash (see sunspotCcsPath).
    */
   sunspotCcsPath?: string;
-  /** The environment's Groth16 proving key. Unset: Solana requests are refused. */
+  /** The environment's Groth16 proving key. Unset: Stellar requests are refused. */
   sunspotPkPath?: string;
   /** The matching verifying key (raw gnark encoding, as deployed on-chain); its sha256 is the attestation's vkHash. */
   sunspotVkPath?: string;
@@ -71,15 +74,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ProverConfi
         })();
   const defaultBb = existsSync(join(homedir(), '.bb', 'bb')) ? join(homedir(), '.bb', 'bb') : 'bb';
   return {
-    circuitJson: env.CIRCUIT_JSON ?? './circuit/pvium_identity.json',
+    circuitJson: env.CIRCUIT_JSON ?? './circuit/handlepay_identity.json',
     vkPath: env.VK_PATH ?? './circuit/vk',
     versionJson: env.CIRCUIT_VERSION_JSON ?? './circuit/version.json',
     bbBin: env.BB_BIN ?? defaultBb,
     sunspotdBin: env.SUNSPOTD_BIN ?? 'sunspotd',
-    sunspotAcirPath: env.SUNSPOT_ACIR_PATH ?? './circuit/pvium_identity.sunspot.json',
+    sunspotAcirPath: env.SUNSPOT_ACIR_PATH ?? './circuit/handlepay_identity.sunspot.json',
     sunspotCcsPath: env.SUNSPOT_CCS_PATH || undefined,
-    sunspotPkPath: env.SUNSPOT_PK_PATH || (env.SUNSPOT_PK_URL ? './data/sunspot/pvium_identity.pk' : undefined),
-    sunspotVkPath: env.SUNSPOT_VK_PATH || (env.SUNSPOT_VK_URL ? './data/sunspot/pvium_identity.vk' : undefined),
+    sunspotPkPath: env.SUNSPOT_PK_PATH || (env.SUNSPOT_PK_URL ? './data/sunspot/handlepay_identity.pk' : undefined),
+    sunspotVkPath: env.SUNSPOT_VK_PATH || (env.SUNSPOT_VK_URL ? './data/sunspot/handlepay_identity.vk' : undefined),
     sunspotPkUrl: env.SUNSPOT_PK_URL || undefined,
     sunspotPkSha256: env.SUNSPOT_PK_SHA256?.toLowerCase().replace(/^0x/, '') || undefined,
     sunspotVkUrl: env.SUNSPOT_VK_URL || undefined,
@@ -114,7 +117,7 @@ export function loadCircuitVersion(cfg: ProverConfig): CircuitVersion {
 
 function readVersionJson(cfg: ProverConfig): CircuitVersion {
   const v = JSON.parse(readFileSync(cfg.versionJson, 'utf8')) as Partial<CircuitVersion>;
-  for (const key of ['circuitVersion', 'vkSha256', 'circuitHash', 'sunspotCircuitHash'] as const) {
+  for (const key of ['circuitVersion', 'vkSha256', 'sunspotVkSha256', 'circuitHash', 'sunspotCircuitHash'] as const) {
     if (v[key] === undefined) throw new Error(`${cfg.versionJson} has no ${key}`);
   }
   return v as CircuitVersion;
@@ -150,7 +153,7 @@ export function sunspotCcsPath(cfg: ProverConfig): string {
   if (cfg.sunspotCcsPath) return cfg.sunspotCcsPath;
   const gnark = readVersionJson(cfg).sunspotGnark;
   const tag = gnark ? `.gnark-${gnark.replace(/[^0-9A-Za-z.-]/g, '')}` : '';
-  return join(dirname(cfg.sunspotPkPath!), `pvium_identity.${readCircuitHash(cfg.sunspotAcirPath)}${tag}.ccs`);
+  return join(dirname(cfg.sunspotPkPath!), `handlepay_identity.${readCircuitHash(cfg.sunspotAcirPath)}${tag}.ccs`);
 }
 
 /**
@@ -189,30 +192,35 @@ export function ensureCircuitJson(cfg: ProverConfig): void {
   writeFileSync(cfg.circuitJson, gunzipSync(readFileSync(gz)));
 }
 
-/** Solana proving is on when a proving key is configured (a path, or a URL to fetch it from). */
-export function solanaEnabled(cfg: ProverConfig): boolean {
+/** Stellar proving is on when a proving key is configured (a path, or a URL to fetch it from). */
+export function stellarEnabled(cfg: ProverConfig): boolean {
   return cfg.sunspotPkPath !== undefined;
 }
 
 /**
- * Make sure the Solana artifacts are in place before the daemon starts: inflate the committed ACIR,
+ * Make sure the Stellar artifacts are in place before the daemon starts: inflate the committed ACIR,
  * fetch the proving and verifying keys when they are missing or do not hash to what is expected.
  * The proving key is gigabytes, so it is never in the image: it lives on a volume and is pulled
  * once from SUNSPOT_PK_URL, then checked by sha256 against SUNSPOT_PK_SHA256 on every start (a
  * key from the wrong setup would mint proofs the deployed verifier rejects). The ACIR's hash must be
- * the one the keys were generated from, same reasoning as for the Ethereum circuit. Returns the vk hash.
+ * the one the keys were generated from. Returns the vk hash.
  */
 export async function ensureSunspotArtifacts(cfg: ProverConfig): Promise<{ vkHash?: string }> {
-  if (!solanaEnabled(cfg)) return {};
+  if (!stellarEnabled(cfg)) return {};
   ensureInflated(cfg.sunspotAcirPath, 'Sunspot ACIR (run yarn sync)');
   const v = readVersionJson(cfg);
   checkCircuitHash(cfg.sunspotAcirPath, v.sunspotCircuitHash, `the Sunspot keys of circuit version ${v.circuitVersion}`);
   await ensureArtifact('proving key', cfg.sunspotPkPath!, cfg.sunspotPkUrl, cfg.sunspotPkSha256);
   if (cfg.sunspotVkPath === undefined) {
-    throw new Error('set SUNSPOT_VK_PATH (or SUNSPOT_VK_URL) to the verifying key matching the proving key: its hash identifies the key set in every Solana attestation');
+    throw new Error('set SUNSPOT_VK_PATH (or SUNSPOT_VK_URL) to the verifying key matching the proving key: its hash identifies the key set in every Stellar attestation');
   }
-  await ensureArtifact('verifying key', cfg.sunspotVkPath, cfg.sunspotVkUrl, cfg.sunspotVkSha256);
-  return { vkHash: '0x' + (await sha256File(cfg.sunspotVkPath)) };
+  const expectedVkHash = (cfg.sunspotVkSha256 ?? v.sunspotVkSha256).toLowerCase().replace(/^0x/, '');
+  await ensureArtifact('verifying key', cfg.sunspotVkPath, cfg.sunspotVkUrl, expectedVkHash);
+  const vkHash = '0x' + (await sha256File(cfg.sunspotVkPath));
+  if (vkHash !== '0x' + expectedVkHash) {
+    throw new Error(`Sunspot verifying key at ${cfg.sunspotVkPath} hashes to ${vkHash} but version.json pins ${v.sunspotVkSha256} for circuit version ${v.circuitVersion}`);
+  }
+  return { vkHash };
 }
 
 function ensureInflated(path: string, what: string): void {
