@@ -1,0 +1,7598 @@
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  getIdentityToken,
+  useIdentityToken,
+  useLinkAccount,
+  usePrivy,
+  useUnlinkEmail,
+  useUnlinkFarcaster,
+  useUnlinkOAuth,
+  useUnlinkPhone,
+  useUnlinkTelegram,
+  useUser,
+} from '@privy-io/react-auth';
+import { useCreateWallet, useSignRawHash } from '@privy-io/react-auth/extended-chains';
+import { Asset, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import type { Transaction } from '@stellar/stellar-sdk';
+import { config, vaultIdForType } from './config';
+import { TokenLogo } from './components/TokenLogo';
+import {
+  downloadReceiptPdf,
+  downloadReceiptPng,
+  downloadStatementCsv,
+  downloadStatementPdf,
+  networkDisplayName,
+  shareReceiptPng,
+} from './lib/documents';
+import type {
+  ReceiptData,
+  ReceiptLine,
+  StatementData,
+  StatementDocumentRow,
+  StatementSummaryRow,
+} from './lib/documents';
+import { decodeQrImageFile, makeQrDataUrl } from './lib/qr';
+import {
+  buildPaymentLink,
+  parsePaymentUrl,
+  readInitialPaymentLink,
+} from './lib/paymentLinks';
+import type { ParsedPaymentLink } from './lib/paymentLinks';
+import {
+  IDENTITY_TYPES,
+  displayIdentityValue,
+  identityHashHex,
+  isValidStellarPublicKey,
+  normalizeIdentityValue,
+  validateIdentityValue,
+} from './lib/types';
+import type { IdentityTypeName } from './lib/types';
+import {
+  assetContractId,
+  buildChangeTrustTransactionXdr,
+  buildClaimAllArgs,
+  buildClaimArgs,
+  buildFundArgs,
+  buildPaymentTransactionXdr,
+  buildRefundArgs,
+  ensureAccountForTransaction,
+  explorerTxUrl,
+  feeForAmount,
+  formatAmount,
+  getMissingTrustlines,
+  grossForNetAmount,
+  MAX_REFUND_WINDOW_SECONDS,
+  MIN_REFUND_WINDOW_SECONDS,
+  networkPassphrase,
+  parsePositiveAmount,
+  randomReference,
+  sendSignedTransaction,
+  simulateContractCall,
+  submitClassicPayment,
+  submitClassicTransaction,
+  toHex,
+} from './lib/stellar';
+import {
+  getFeePolicy,
+  getRecipientPreview,
+  getWalletActivity,
+  getWalletBalances,
+  getWalletInbox,
+  getWalletProfile,
+  prepareClaim,
+  prepareRefund,
+  registerWallet,
+} from './lib/walletApi';
+import type {
+  FeePolicy,
+  InboxDeposit,
+  LinkedIdentityView,
+  RecipientPreview,
+  WalletActivity,
+  WalletBalance,
+  WalletBalances,
+  WalletInbox,
+  WalletProfile,
+} from './lib/walletApi';
+
+const NAV_ITEMS = [
+  { id: 'home', label: 'Home', icon: 'home' },
+  { id: 'portfolio', label: 'Portfolio', icon: 'portfolio' },
+  { id: 'inbox', label: 'Inbox', icon: 'inbox' },
+  { id: 'send', label: 'Send', icon: 'send' },
+  { id: 'receive', label: 'Receive', icon: 'receive' },
+  { id: 'swap', label: 'Swap', icon: 'swap' },
+  { id: 'profile', label: 'Profile', icon: 'profile' },
+] as const;
+
+const HIDDEN_AMOUNT = '••••••';
+const SEND_HOLD_MS = 2000;
+const SEND_HOLD_SECONDS = SEND_HOLD_MS / 1000;
+const IDLE_LOCK_MS = 10 * 60 * 1000;
+const PORTFOLIO_PAGE_SIZE = 8;
+const INBOX_PAGE_SIZE = 6;
+
+type Section = (typeof NAV_ITEMS)[number]['id'];
+type ExpiryPreset = '1d' | '3d' | '7d' | '14d' | '30d' | 'custom';
+type IconName =
+  | 'home'
+  | 'portfolio'
+  | 'inbox'
+  | 'send'
+  | 'receive'
+  | 'swap'
+  | 'profile'
+  | 'wallet'
+  | 'copy'
+  | 'check'
+  | 'settings'
+  | 'sun'
+  | 'moon'
+  | 'logout'
+  | 'link'
+  | 'shield'
+  | 'chevron'
+  | 'plus'
+  | 'spark'
+  | 'download'
+  | 'eye'
+  | 'eyeOff'
+  | 'scan'
+  | 'share'
+  | 'qr';
+
+function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
+  const props = {
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.7,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  switch (name) {
+    case 'home':
+      return (
+        <svg {...props}>
+          <path d="M3 10.5 12 3l9 7.5" />
+          <path d="M5 9.5V21h14V9.5" />
+          <path d="M9.5 21v-6h5v6" />
+        </svg>
+      );
+    case 'portfolio':
+      return (
+        <svg {...props}>
+          <path d="M4 20V11" />
+          <path d="M10 20V5" />
+          <path d="M16 20v-6" />
+          <path d="M3 20h18" />
+        </svg>
+      );
+    case 'download':
+      return (
+        <svg {...props}>
+          <path d="M12 4v11" />
+          <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+          <path d="M5 20h14" />
+        </svg>
+      );
+    case 'inbox':
+      return (
+        <svg {...props}>
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="M3 13h5l1.8 2.6h4.4L16 13h5" />
+        </svg>
+      );
+    case 'send':
+      return (
+        <svg {...props}>
+          <path d="M7 17 17 7" />
+          <path d="M8 7h9v9" />
+        </svg>
+      );
+    case 'receive':
+      return (
+        <svg {...props}>
+          <path d="M17 7 7 17" />
+          <path d="M16 17H7V8" />
+        </svg>
+      );
+    case 'swap':
+      return (
+        <svg {...props}>
+          <path d="M4 8h14" />
+          <path d="m14 4 4 4-4 4" />
+          <path d="M20 16H6" />
+          <path d="m10 12-4 4 4 4" />
+        </svg>
+      );
+    case 'profile':
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="8" r="4" />
+          <path d="M4.5 20.5c.8-3.8 3.8-5.5 7.5-5.5s6.7 1.7 7.5 5.5" />
+        </svg>
+      );
+    case 'wallet':
+      return (
+        <svg {...props}>
+          <rect x="3" y="6" width="18" height="13" rx="3" />
+          <path d="M3 10h18" />
+          <circle cx="16.5" cy="14.5" r="1" />
+        </svg>
+      );
+    case 'copy':
+      return (
+        <svg {...props}>
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M5 15V6a2 2 0 0 1 2-2h9" />
+        </svg>
+      );
+    case 'check':
+      return (
+        <svg {...props}>
+          <path d="m5 12 4.5 4.5L19 7" />
+        </svg>
+      );
+    case 'settings':
+      return (
+        <svg {...props}>
+          <path d="M4 7h10" />
+          <path d="M18 7h2" />
+          <circle cx="16" cy="7" r="2" />
+          <path d="M4 17h2" />
+          <path d="M10 17h10" />
+          <circle cx="8" cy="17" r="2" />
+        </svg>
+      );
+    case 'sun':
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+        </svg>
+      );
+    case 'moon':
+      return (
+        <svg {...props}>
+          <path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5z" />
+        </svg>
+      );
+    case 'logout':
+      return (
+        <svg {...props}>
+          <path d="M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h4" />
+          <path d="m16 17 5-5-5-5" />
+          <path d="M21 12H9" />
+        </svg>
+      );
+    case 'link':
+      return (
+        <svg {...props}>
+          <path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1" />
+          <path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20.1l1.1-1.1" />
+        </svg>
+      );
+    case 'shield':
+      return (
+        <svg {...props}>
+          <path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3z" />
+          <path d="m8.5 12 2.3 2.3 4.7-4.7" />
+        </svg>
+      );
+    case 'chevron':
+      return (
+        <svg {...props}>
+          <path d="m9 6 6 6-6 6" />
+        </svg>
+      );
+    case 'plus':
+      return (
+        <svg {...props}>
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      );
+    case 'spark':
+      return (
+        <svg {...props}>
+          <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+        </svg>
+      );
+    case 'eye':
+      return (
+        <svg {...props}>
+          <path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      );
+    case 'eyeOff':
+      return (
+        <svg {...props}>
+          <path d="M3.5 3.5 20.5 20.5" />
+          <path d="M10.6 5.9c.5-.1.9-.1 1.4-.1 6 0 9.5 6.2 9.5 6.2a17 17 0 0 1-2.4 3.2" />
+          <path d="M6.3 7.8A17 17 0 0 0 2.5 12S6 18.2 12 18.2c1.4 0 2.7-.3 3.8-.8" />
+          <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+        </svg>
+      );
+    case 'scan':
+      return (
+        <svg {...props}>
+          <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8" />
+          <path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8" />
+          <path d="M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16" />
+          <path d="M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16" />
+          <path d="M4 12h16" />
+        </svg>
+      );
+    case 'share':
+      return (
+        <svg {...props}>
+          <circle cx="18" cy="5" r="2.5" />
+          <circle cx="6" cy="12" r="2.5" />
+          <circle cx="18" cy="19" r="2.5" />
+          <path d="m8.3 10.8 7.4-4.4" />
+          <path d="m8.3 13.2 7.4 4.4" />
+        </svg>
+      );
+    case 'qr':
+      return (
+        <svg {...props}>
+          <rect x="4" y="4" width="6" height="6" rx="1.2" />
+          <rect x="14" y="4" width="6" height="6" rx="1.2" />
+          <rect x="4" y="14" width="6" height="6" rx="1.2" />
+          <path d="M14 14h2.5v2.5H14z" />
+          <path d="M20 14v2.5h-2.5" />
+          <path d="M14 20h2.5" />
+          <path d="M20 20h.01" />
+        </svg>
+      );
+    default:
+      return null;
+  }
+}
+
+function shortAddress(address: string | null | undefined) {
+  return address && address.length > 14
+    ? `${address.slice(0, 7)}…${address.slice(-6)}`
+    : address || '';
+}
+
+function displayIdentity(type: string) {
+  return IDENTITY_TYPES.find((identity) => identity.name === type)?.label ?? type;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function linkedStellarAddress(accounts: unknown): string | null {
+  if (!Array.isArray(accounts)) return null;
+  const wallet = accounts.find((value) => {
+    if (!isRecord(value) || value.type !== 'wallet' || typeof value.address !== 'string') {
+      return false;
+    }
+    const chain = value.chainType ?? value.chain_type;
+    return (chain === 'stellar' || chain === undefined) && value.address.startsWith('G');
+  });
+  return isRecord(wallet) && typeof wallet.address === 'string' ? wallet.address : null;
+}
+
+const LINKED_ACCOUNT_VALUE_KEYS: Record<string, { keys: string[]; lower: boolean }> = {
+  email: { keys: ['address', 'email'], lower: true },
+  phone: { keys: ['phoneNumber', 'number'], lower: false },
+  google_oauth: { keys: ['email'], lower: true },
+  twitter_oauth: { keys: ['username'], lower: true },
+  discord_oauth: { keys: ['username'], lower: true },
+  github_oauth: { keys: ['username'], lower: true },
+  linkedin_oauth: { keys: ['email'], lower: true },
+  apple_oauth: { keys: ['email'], lower: true },
+  telegram: { keys: ['username'], lower: true },
+  tiktok_oauth: { keys: ['username'], lower: true },
+  instagram_oauth: { keys: ['username'], lower: true },
+  farcaster: { keys: ['username'], lower: true },
+};
+
+function asciiLower(value: string) {
+  return value.replace(/[A-Z]/g, (char) =>
+    String.fromCharCode(char.charCodeAt(0) + 32),
+  );
+}
+
+function linkedIdentitiesFromPrivy(accounts: unknown): LinkedIdentityView[] {
+  if (!Array.isArray(accounts)) return [];
+  const found: LinkedIdentityView[] = [];
+  const seen = new Set<string>();
+  const push = (type: string, value: string, normalized: string) => {
+    const key = `${type}:${normalized}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({ type, value });
+  };
+
+  for (const account of accounts) {
+    if (!isRecord(account) || typeof account.type !== 'string') continue;
+    const spec = LINKED_ACCOUNT_VALUE_KEYS[account.type];
+    if (!spec) continue;
+    const value = spec.keys
+      .map((key) => account[key])
+      .find(
+        (candidate): candidate is string =>
+          typeof candidate === 'string' && candidate.length > 0,
+      );
+    if (!value) continue;
+    const normalized = spec.lower ? asciiLower(value) : value;
+    push(account.type, value, normalized);
+    if (
+      account.type === 'google_oauth' ||
+      account.type === 'linkedin_oauth' ||
+      account.type === 'apple_oauth'
+    ) {
+      push('email', value, normalized);
+    }
+  }
+  return found;
+}
+
+type PrivyIdentityEntry = LinkedIdentityView & {
+  account: Record<string, unknown>;
+};
+
+function privyIdentityEntries(accounts: unknown): PrivyIdentityEntry[] {
+  if (!Array.isArray(accounts)) return [];
+  const found: PrivyIdentityEntry[] = [];
+  const seen = new Set<string>();
+  for (const account of accounts) {
+    if (!isRecord(account) || typeof account.type !== 'string') continue;
+    if (account.type === 'wallet') continue;
+    const spec = LINKED_ACCOUNT_VALUE_KEYS[account.type];
+    if (!spec) continue;
+    const value = spec.keys
+      .map((key) => account[key])
+      .find(
+        (candidate): candidate is string =>
+          typeof candidate === 'string' && candidate.length > 0,
+      );
+    if (!value) continue;
+    const normalized = spec.lower ? asciiLower(value) : value;
+    const key = `${account.type}:${normalized}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    found.push({ type: account.type, value, account });
+  }
+  return found;
+}
+
+function linkedAccountTypes(accounts: unknown): Set<string> {
+  const types = new Set<string>();
+  if (!Array.isArray(accounts)) return types;
+  for (const account of accounts) {
+    if (isRecord(account) && typeof account.type === 'string') {
+      types.add(account.type);
+    }
+  }
+  return types;
+}
+
+const PROFILE_NAME_TYPES = [
+  'google_oauth',
+  'twitter_oauth',
+  'github_oauth',
+  'discord_oauth',
+  'farcaster',
+  'linkedin_oauth',
+  'apple_oauth',
+  'email',
+  'phone',
+  'telegram',
+  'tiktok_oauth',
+  'instagram_oauth',
+  'twitch_oauth',
+  'spotify_oauth',
+  'line_oauth',
+];
+
+function firstString(account: Record<string, unknown>, keys: string[]) {
+  for (const key of keys) {
+    const value = account[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function accountDisplayName(account: Record<string, unknown>) {
+  switch (account.type) {
+    case 'google_oauth':
+    case 'linkedin_oauth':
+    case 'apple_oauth':
+      return firstString(account, ['name', 'email']);
+    case 'twitter_oauth':
+    case 'github_oauth':
+      return firstString(account, ['name', 'username']);
+    case 'farcaster':
+      return firstString(account, ['display_name', 'username']);
+    case 'email':
+      return firstString(account, ['address', 'email']);
+    case 'phone':
+      return firstString(account, ['phoneNumber', 'number']);
+    case 'discord_oauth':
+    case 'telegram':
+    case 'tiktok_oauth':
+    case 'instagram_oauth':
+    case 'twitch_oauth':
+    case 'spotify_oauth':
+    case 'line_oauth':
+      return firstString(account, ['username', 'name', 'display_name', 'email']);
+    default:
+      return firstString(account, ['name', 'username', 'display_name', 'email', 'address']);
+  }
+}
+
+function initialsFromName(value: string) {
+  const base = value.replace(/^@/, '').split('@')[0].trim();
+  if (!base) return '';
+  const parts = base.split(/[\s._-]+/).filter(Boolean);
+  if (!parts.length) return '';
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return parts[0].slice(0, 2).toUpperCase();
+}
+
+function profileIdentityFromAccounts(accounts: unknown): {
+  name: string | null;
+  initials: string | null;
+} {
+  if (!Array.isArray(accounts)) return { name: null, initials: null };
+  const entries = accounts.filter(isRecord);
+  for (const type of PROFILE_NAME_TYPES) {
+    const account = entries.find((candidate) => candidate.type === type);
+    if (!account) continue;
+    const name = accountDisplayName(account);
+    if (name) {
+      return { name, initials: initialsFromName(name) || null };
+    }
+  }
+  return { name: null, initials: null };
+}
+
+const UNLINK_OAUTH_PROVIDERS: Record<
+  string,
+  | 'google'
+  | 'discord'
+  | 'twitter'
+  | 'github'
+  | 'spotify'
+  | 'instagram'
+  | 'tiktok'
+  | 'linkedin'
+  | 'apple'
+  | 'line'
+  | 'twitch'
+> = {
+  google_oauth: 'google',
+  discord_oauth: 'discord',
+  twitter_oauth: 'twitter',
+  github_oauth: 'github',
+  spotify_oauth: 'spotify',
+  instagram_oauth: 'instagram',
+  tiktok_oauth: 'tiktok',
+  linkedin_oauth: 'linkedin',
+  apple_oauth: 'apple',
+  line_oauth: 'line',
+  twitch_oauth: 'twitch',
+};
+
+function ProviderLogo({ type, size = 18 }: { type: string; size?: number }) {
+  const svgProps = {
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    'aria-hidden': true as const,
+    className: 'provider-svg',
+  };
+  switch (type) {
+    case 'google_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M21.6 12.23c0-.71-.06-1.39-.18-2.05H12v3.88h5.38a4.6 4.6 0 0 1-2 3.02v2.51h3.24c1.9-1.75 2.98-4.33 2.98-7.36z" />
+          <path d="M12 22c2.7 0 4.96-.9 6.62-2.42l-3.24-2.51c-.9.6-2.04.96-3.38.96-2.6 0-4.8-1.76-5.58-4.12H3.08v2.59A9.99 9.99 0 0 0 12 22z" />
+          <path d="M6.42 13.91A6.01 6.01 0 0 1 6.11 12c0-.66.11-1.3.31-1.91V7.5H3.08a9.99 9.99 0 0 0 0 9l3.34-2.59z" />
+          <path d="M12 5.97c1.47 0 2.79.5 3.83 1.5l2.87-2.87C16.95 2.99 14.7 2 12 2a9.99 9.99 0 0 0-8.92 5.5l3.34 2.59C7.2 7.73 9.4 5.97 12 5.97z" />
+        </svg>
+      );
+    case 'twitter_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M18.24 2.25h3.31l-7.23 8.26 8.5 11.24h-6.66l-5.21-6.82-5.97 6.82H1.67l7.73-8.84L1.25 2.25h6.83l4.71 6.23 5.45-6.23zm-1.16 17.52h1.83L7.08 4.13H5.12l11.96 15.64z" />
+        </svg>
+      );
+    case 'github_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M12 .3A12 12 0 0 0 3.8 21.3c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.6-4-1.6-.6-1.3-1.4-1.7-1.4-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.5 4.4 18.5 4.7 18.5 4.7c.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3z" />
+        </svg>
+      );
+    case 'discord_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M19.3 5.3A16 16 0 0 0 15.2 4l-.5 1a13.5 13.5 0 0 0-5.4 0L8.8 4a16 16 0 0 0-4.1 1.3C2.2 9.1 1.5 12.8 1.9 16.4a16.6 16.6 0 0 0 5 2.6l1.1-1.8c-.6-.2-1.2-.5-1.7-.8.1.1.3.2.4.3a13.2 13.2 0 0 0 10.8 0c.1-.1.3-.2.4-.3-.6.3-1.1.6-1.7.8l1.1 1.8a16.6 16.6 0 0 0 5-2.6c.4-4.2-.7-7.9-2.9-11.1zM8.6 14.3c-.8 0-1.5-.8-1.5-1.7 0-.9.7-1.7 1.5-1.7.9 0 1.5.8 1.5 1.7 0 .9-.6 1.7-1.5 1.7zm6.8 0c-.8 0-1.5-.8-1.5-1.7 0-.9.7-1.7 1.5-1.7.9 0 1.5.8 1.5 1.7 0 .9-.6 1.7-1.5 1.7z" />
+        </svg>
+      );
+    case 'farcaster':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M6 20V9a6 6 0 0 1 12 0v11" />
+          <path d="M9 20v-6h6v6" />
+        </svg>
+      );
+    case 'linkedin_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <rect x="3" y="3" width="18" height="18" rx="3" opacity="0.16" />
+          <path d="M7.5 9.5h2.2V17H7.5V9.5zm1.1-3.2a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zM11.5 9.5h2.1v1c.4-.7 1.2-1.2 2.3-1.2 1.9 0 2.6 1.2 2.6 3.2V17h-2.2v-4c0-1-.3-1.5-1.1-1.5-.9 0-1.5.6-1.5 1.7V17h-2.2V9.5z" />
+        </svg>
+      );
+    case 'apple_oauth':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M16.4 12.8c0-2 1.6-3 1.7-3.1a3.9 3.9 0 0 0-3.1-1.7c-1.3-.1-2.5.8-3.2.8-.7 0-1.7-.8-2.8-.8A4.2 4.2 0 0 0 5.4 10c-1.5 2.6-.4 6.5 1.1 8.6.7 1 1.6 2.2 2.8 2.1 1.1 0 1.5-.7 2.8-.7s1.7.7 2.8.7c1.2 0 2-1 2.7-2 .9-1.2 1.2-2.4 1.2-2.5-.1 0-2.4-1-2.4-3.4zM14.4 6.5c.6-.7 1-1.7.9-2.7-.9 0-2 .6-2.6 1.3-.6.7-1.1 1.7-.9 2.7 1 .1 2-.5 2.6-1.3z" />
+        </svg>
+      );
+    case 'telegram':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="m21 4-3.2 15.2-5.3-4-2.7 2.4.3-4.4L19 6.5 7.2 12.5 3 10.8 21 4z" />
+        </svg>
+      );
+    case 'tiktok_oauth':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M14 4v10.5a4 4 0 1 1-3-3.9" />
+          <path d="M14 4c.5 2.5 2 4 4.5 4.2" />
+        </svg>
+      );
+    case 'instagram_oauth':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <rect x="4" y="4" width="16" height="16" rx="4" />
+          <circle cx="12" cy="12" r="3.5" />
+          <circle cx="17" cy="7" r="0.8" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'twitch_oauth':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M5 4h15v11l-4 4h-3l-3 2v-2H5V4z" />
+          <path d="M10 8v4M15 8v4" />
+        </svg>
+      );
+    case 'spotify_oauth':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M7.5 9.5c3-1 6.5-.7 9 1M8 12.5c2.5-.8 5.2-.5 7.3.9M8.7 15.3c2-.6 4-.4 5.7.7" />
+        </svg>
+      );
+    case 'line_oauth':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M20 11.5c0 4-3.6 7.2-8 7.2-1.1 0-2.2-.2-3.2-.6L4 20l1.2-3.3A6.7 6.7 0 0 1 4 11.5c0-4 3.6-7.2 8-7.2s8 3.2 8 7.2z" />
+          <path d="M8 10v4M8 12h2M12 10v4M15 10h2" />
+        </svg>
+      );
+    case 'email':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="m4 7 8 6 8-6" />
+        </svg>
+      );
+    case 'phone':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M6.6 3h2.2l1.4 4-2 1.4a13.6 13.6 0 0 0 7.4 7.4l1.4-2 4 1.4v2.2A2.6 2.6 0 0 1 18.4 20 15.4 15.4 0 0 1 4 5.6 2.6 2.6 0 0 1 6.6 3z" />
+        </svg>
+      );
+    case 'whatsapp':
+      return (
+        <svg {...svgProps} fill="currentColor">
+          <path d="M12.04 2.5a9.4 9.4 0 0 0-8.16 14.07L2.4 21.6l5.16-1.35a9.4 9.4 0 1 0 4.48-17.75zm0 1.7a7.7 7.7 0 0 1 0 15.4 7.65 7.65 0 0 1-3.9-1.06l-.28-.17-3.02.79.8-2.95-.18-.3a7.7 7.7 0 0 1 6.58-11.71zm-3.27 3.6c-.17 0-.44.07-.68.32-.24.26-.9.88-.9 2.14s.92 2.48 1.05 2.65c.13.18 1.8 2.88 4.45 3.92 2.2.87 2.65.7 3.13.65.48-.04 1.55-.63 1.77-1.24.22-.61.22-1.14.15-1.24-.06-.11-.24-.18-.5-.31-.26-.13-1.55-.76-1.79-.85-.24-.09-.41-.13-.59.13-.17.26-.68.85-.83 1.03-.15.17-.31.2-.57.06-.26-.13-1.1-.4-2.1-1.29-.78-.69-1.3-1.55-1.45-1.81-.15-.26-.02-.4.11-.53.12-.12.26-.31.39-.46.13-.15.17-.26.26-.44.09-.17.04-.33-.02-.46-.07-.13-.59-1.42-.8-1.94-.21-.51-.43-.44-.59-.45l-.5-.01z" />
+        </svg>
+      );
+    case 'wallet':
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="6" width="18" height="13" rx="3" />
+          <path d="M3 10h18" />
+          <circle cx="16.5" cy="14.5" r="1" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    default:
+      return (
+        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1" />
+          <path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20.1l1.1-1.1" />
+        </svg>
+      );
+  }
+}
+
+function receiptShareSummary(receipt: ReceiptData | null) {
+  if (!receipt) return 'HandlePay transaction on Stellar';
+  if (receipt.overline.includes('CLAIM')) {
+    return `Claimed ${receipt.amount} with HandlePay on Stellar`;
+  }
+  if (receipt.overline.includes('RECEIVED')) {
+    return `Received ${receipt.amount} with HandlePay on Stellar`;
+  }
+  return `Sent ${receipt.amount} with HandlePay on Stellar`;
+}
+
+function socialShareTargets(title: string, text: string, url: string) {
+  const combined = `${text}\n${url}`;
+  const encodedText = encodeURIComponent(text);
+  const encodedCombined = encodeURIComponent(combined);
+  return [
+    {
+      key: 'x',
+      label: 'X / Twitter',
+      logo: 'twitter_oauth',
+      href: `https://x.com/intent/post?text=${encodedCombined}`,
+    },
+    {
+      key: 'telegram',
+      label: 'Telegram',
+      logo: 'telegram',
+      href: `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodedText}`,
+    },
+    {
+      key: 'whatsapp',
+      label: 'WhatsApp',
+      logo: 'whatsapp',
+      href: `https://wa.me/?text=${encodedCombined}`,
+    },
+    {
+      key: 'email',
+      label: 'Email',
+      logo: 'email',
+      href: `mailto:?subject=${encodeURIComponent(title)}&body=${encodedCombined}`,
+    },
+  ];
+}
+
+function SocialShareButton({
+  title,
+  text,
+  url,
+  onNotice,
+  className = 'btn btn-ghost btn-sm',
+  label = 'Share',
+  note = 'Social apps open with the explorer link. Use Share PNG to post the receipt image.',
+  disabled = false,
+}: {
+  title: string;
+  text: string;
+  url: string;
+  onNotice?: (message: string) => void;
+  className?: string;
+  label?: string;
+  note?: string;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const targets = socialShareTargets(title, text, url);
+  const navigatorWithShare = navigator as Navigator & {
+    share?: (data: ShareData) => Promise<void>;
+  };
+  const canNativeShare = typeof navigatorWithShare.share === 'function';
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+
+  async function copyLink() {
+    try {
+      await copyTextToClipboard(url);
+      setCopied(true);
+      onNotice?.('Link copied.');
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      onNotice?.('Could not copy the link.');
+    }
+  }
+
+  async function nativeShare() {
+    if (!navigatorWithShare.share) return;
+    try {
+      await navigatorWithShare.share({ title, text: `${text}\n${url}` });
+      setOpen(false);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        onNotice?.('Could not open the share sheet.');
+      }
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className={className}
+        onClick={() => setOpen(true)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        disabled={disabled}
+      >
+        <Icon name="share" size={14} />
+        {label}
+      </button>
+      {open
+        ? createPortal(
+            <div
+              className="social-share-overlay"
+              role="presentation"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) setOpen(false);
+              }}
+            >
+              <div
+                className="social-share-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Share this payment"
+              >
+                <button
+                  type="button"
+                  className="success-close"
+                  onClick={() => setOpen(false)}
+                  aria-label="Close share dialog"
+                >
+                  ×
+                </button>
+                <p className="overline">SOCIAL SHARE</p>
+                <h3>Share this payment</h3>
+                <p className="social-share-copy">{text}</p>
+                <div className="social-share-grid">
+                  {targets.map((target) => (
+                    <a
+                      key={target.key}
+                      className="social-share-option"
+                      href={target.href}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => setOpen(false)}
+                    >
+                      <span className="social-share-icon">
+                        <ProviderLogo type={target.logo} size={16} />
+                      </span>
+                      <span>{target.label}</span>
+                    </a>
+                  ))}
+                </div>
+                <div className="social-share-footer">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyLink()}
+                  >
+                    <Icon name={copied ? 'check' : 'link'} size={14} />
+                    {copied ? 'Link copied' : 'Copy link'}
+                  </button>
+                  {canNativeShare ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void nativeShare()}
+                    >
+                      <Icon name="share" size={14} />
+                      More apps
+                    </button>
+                  ) : null}
+                </div>
+                <p className="social-share-note">{note}</p>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
+
+function IdentityStackAvatar({
+  identities,
+  fallback,
+}: {
+  identities: Array<{ type: string }>;
+  fallback: string;
+}) {
+  const uniqueTypes: string[] = [];
+  for (const identity of identities) {
+    if (identity.type === 'wallet' || uniqueTypes.includes(identity.type)) continue;
+    uniqueTypes.push(identity.type);
+  }
+  if (!uniqueTypes.length) {
+    return <span className="avatar">{fallback}</span>;
+  }
+  const visibleTypes =
+    uniqueTypes.length > 3 ? uniqueTypes.slice(0, 2) : uniqueTypes.slice(0, 3);
+  const overflowCount = uniqueTypes.length > 3 ? uniqueTypes.length - 2 : 0;
+  return (
+    <span className="avatar account-avatar" aria-hidden="true">
+      {fallback}
+      <span className="identity-badge">
+        {visibleTypes.map((type) => (
+          <span className="identity-badge-item" key={type}>
+            <ProviderLogo type={type} size={7} />
+          </span>
+        ))}
+        {overflowCount > 0 ? (
+          <span className="identity-badge-item identity-badge-more">
+            +{overflowCount}
+          </span>
+        ) : null}
+      </span>
+    </span>
+  );
+}
+
+type AddressCopyIdentity = {
+  type: string;
+  value: string;
+};
+
+function AddressCopyMenu({
+  address,
+  identities,
+  copied,
+  onCopy,
+  variant,
+}: {
+  address: string | null | undefined;
+  identities: AddressCopyIdentity[];
+  copied: string;
+  onCopy: (value: string, key: string) => void | Promise<void>;
+  variant: 'balance' | 'address-box' | 'profile-address';
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const closeTimer = useRef<number | null>(null);
+  const openedByHover = useRef(false);
+
+  const options: Array<{
+    key: string;
+    label: string;
+    value: string;
+    display: string;
+    type: string;
+  }> = [];
+  if (address) {
+    options.push({
+      key: `${variant}-wallet`,
+      label: 'Wallet address',
+      value: address,
+      display: shortAddress(address),
+      type: 'wallet',
+    });
+  }
+  for (const identity of identities) {
+    if (identity.type === 'wallet') continue;
+    const display = displayIdentityValue(identity.type, identity.value);
+    if (!display) continue;
+    options.push({
+      key: `${variant}-${identity.type}-${identity.value}`,
+      label: displayIdentity(identity.type),
+      value: display,
+      display,
+      type: identity.type,
+    });
+  }
+
+  function clearCloseTimer() {
+    if (closeTimer.current !== null) {
+      window.clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  }
+
+  function openFromHover() {
+    clearCloseTimer();
+    if (!open) {
+      openedByHover.current = true;
+      setOpen(true);
+    }
+  }
+
+  function scheduleHoverClose() {
+    clearCloseTimer();
+    closeTimer.current = window.setTimeout(() => {
+      openedByHover.current = false;
+      setOpen(false);
+    }, 160);
+  }
+
+  function toggleMenu() {
+    clearCloseTimer();
+    if (open && openedByHover.current) {
+      openedByHover.current = false;
+      return;
+    }
+    openedByHover.current = false;
+    setOpen((current) => !current);
+  }
+
+  useEffect(
+    () => () => {
+      clearCloseTimer();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        rootRef.current &&
+        event.target instanceof Node &&
+        !rootRef.current.contains(event.target)
+      ) {
+        openedByHover.current = false;
+        setOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        openedByHover.current = false;
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [open]);
+
+  const containerClass =
+    variant === 'balance'
+      ? 'address-copy-menu address-copy-menu-balance'
+      : variant === 'profile-address'
+        ? 'address-copy-menu address-copy-menu-profile-address'
+        : 'address-copy-menu address-copy-menu-address-box';
+
+  return (
+    <div
+      className={containerClass}
+      ref={rootRef}
+      onPointerEnter={(event) => {
+        if (event.pointerType === 'mouse') openFromHover();
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType === 'mouse') scheduleHoverClose();
+      }}
+    >
+      {variant === 'balance' ? (
+        <button
+          type="button"
+          className="balance-address address-copy-trigger"
+          onClick={toggleMenu}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          title="Copy wallet address or linked username"
+        >
+          {shortAddress(address)}
+          <Icon name="chevron" size={13} />
+        </button>
+      ) : (
+        <div className={variant === 'profile-address' ? 'profile-address' : 'address-box'}>
+          <code>{address}</code>
+          <button
+            type="button"
+            className={`icon-button address-copy-trigger${
+              variant === 'profile-address' ? ' subtle' : ''
+            }`}
+            onClick={toggleMenu}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-label="Copy wallet address or linked username"
+          >
+            <Icon name="chevron" size={variant === 'profile-address' ? 16 : 18} />
+          </button>
+        </div>
+      )}
+      {open ? (
+        <div
+          className="address-copy-popover"
+          role="menu"
+          aria-label="Copy wallet address or linked username"
+        >
+          <span className="address-copy-menu-title">Copy</span>
+          {options.map((option) => (
+            <button
+              key={option.key}
+              type="button"
+              role="menuitem"
+              className={`address-copy-option${
+                option.type === 'wallet' ? ' mono' : ''
+              }`}
+              onClick={() => void onCopy(option.value, option.key)}
+            >
+              <span className="address-copy-option-icon">
+                <ProviderLogo type={option.type} size={15} />
+              </span>
+              <span className="address-copy-option-copy">
+                <small>{option.label}</small>
+                <strong>{option.display}</strong>
+              </span>
+              <Icon name={copied === option.key ? 'check' : 'copy'} size={14} />
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function formatDeadline(deposit: InboxDeposit) {
+  const deadline = Number(deposit.funded_at) + Number(deposit.refund_window);
+  const remaining = deadline - Math.floor(Date.now() / 1000);
+  if (remaining <= 0) return 'Refund window ended';
+  const days = Math.floor(remaining / 86400);
+  const hours = Math.floor((remaining % 86400) / 3600);
+  return days ? `${days}d ${hours}h left` : `${Math.max(1, hours)}h left`;
+}
+
+function formatFeeBps(feeBps: number) {
+  return `${(Math.max(0, feeBps) / 100).toFixed(2)}%`;
+}
+
+function refundWindowSecondsFor(
+  preset: ExpiryPreset,
+  customDays: string,
+): bigint | null {
+  if (preset === 'custom') {
+    if (!customDays.trim()) return null;
+    const days = Number(customDays);
+    if (!Number.isFinite(days) || days <= 0) return null;
+    const seconds = BigInt(Math.round(days * 86_400));
+    if (
+      seconds < MIN_REFUND_WINDOW_SECONDS ||
+      seconds > MAX_REFUND_WINDOW_SECONDS
+    ) {
+      return null;
+    }
+    return seconds;
+  }
+  const days = { '1d': 1, '3d': 3, '7d': 7, '14d': 14, '30d': 30 }[preset];
+  return BigInt(days) * 86_400n;
+}
+
+function formatExpiryDate(date: Date) {
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date);
+}
+
+function groupClaimFees(deposits: InboxDeposit[], feeBps: number) {
+  const groups = new Map<
+    string,
+    {
+      tokenAddress: string;
+      symbol: string;
+      decimals: number;
+      claimed: bigint;
+      fee: bigint;
+    }
+  >();
+  for (const deposit of deposits) {
+    const decimals = deposit.token_decimals ?? 7;
+    const claimed = BigInt(deposit.net_amount || deposit.amount || '0');
+    const fee = feeForAmount(claimed, feeBps);
+    const existing = groups.get(deposit.token_address);
+    if (existing) {
+      existing.claimed += claimed;
+      existing.fee += fee;
+    } else {
+      groups.set(deposit.token_address, {
+        tokenAddress: deposit.token_address,
+        symbol: assetSymbol(deposit),
+        decimals,
+        claimed,
+        fee,
+      });
+    }
+  }
+  return Array.from(groups.values());
+}
+
+function formatUnits(raw: string, decimals: number | null | undefined) {
+  let value: bigint;
+  try {
+    value = BigInt(raw);
+  } catch {
+    return raw;
+  }
+  const places = Math.max(0, Math.min(18, decimals ?? 7));
+  const base = 10n ** BigInt(places);
+  const whole = value / base;
+  const fraction = (value % base).toString().padStart(places, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+function formatDepositDate(fundedAt: string) {
+  const seconds = Number(fundedAt);
+  if (!Number.isFinite(seconds)) return '';
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(seconds * 1000));
+}
+
+function formatTokenAmount(raw: string) {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return raw;
+  if (value > 0 && value < 0.0000001) return '<0.0000001';
+  return value.toLocaleString(undefined, { maximumFractionDigits: 7 });
+}
+
+function formatUsd(value: number) {
+  if (!Number.isFinite(value)) return '—';
+  if (value > 0 && value < 0.0001) return '<$0.0001';
+  const maximumFractionDigits =
+    value !== 0 && Math.abs(value) < 1 ? 4 : 2;
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits,
+  }).format(value);
+}
+
+function assetSymbol(deposit: { token_symbol: string | null; token_address: string }) {
+  const symbol = deposit.token_symbol?.trim();
+  if (
+    (config.xlmSacId && deposit.token_address === config.xlmSacId) ||
+    symbol?.toLowerCase() === 'native'
+  ) {
+    return 'XLM';
+  }
+  return symbol || 'token';
+}
+
+function identityTypeForVault(vaultAddress: string) {
+  for (const [type, id] of Object.entries(config.vaultIdsByType)) {
+    if (id === vaultAddress) return type;
+  }
+  return null;
+}
+
+function activityIdentityType(item: WalletActivity) {
+  if (item.identity_type) return item.identity_type;
+  return identityTypeForVault(item.vault_address);
+}
+
+function activityDescription(item: WalletActivity, credential?: StoredCredential | null) {
+  const type = credential?.type ?? activityIdentityType(item);
+  if (item.kind === 'claim') {
+    if (type === 'wallet') return 'Claimed from wallet deposit';
+    const label = type ? displayIdentity(type) : 'identity';
+    return `Claimed via ${label}`;
+  }
+  if (item.kind === 'transfer' || type === 'wallet') {
+    return item.direction === 'sent' ? 'Sent to wallet' : 'Received from wallet';
+  }
+  const label = type ? displayIdentity(type) : 'identity';
+  return item.direction === 'sent' ? `Sent to ${label}` : `Received via ${label}`;
+}
+
+function activityDisplayAmount(item: WalletActivity) {
+  return item.net_amount || item.amount;
+}
+
+function activityStatus(item: WalletActivity, address?: string | null) {
+  if (item.kind === 'transfer') return 'Completed';
+  if (item.kind === 'claim') return 'Claimed';
+  if (item.direction === 'sent') {
+    if (item.consumed) return item.status === 'refunded' ? 'Refunded' : 'Claimed';
+    return activityIsRefundable(item, address) ? 'Refundable' : 'Sent';
+  }
+  return depositStatus(item);
+}
+
+function activityAmountSign(item: WalletActivity) {
+  if (item.kind !== 'transfer' && item.direction === 'sent' && item.status === 'refunded') {
+    return '+';
+  }
+  return item.direction === 'sent' ? '−' : '+';
+}
+
+function settledLabel(deposit: InboxDeposit) {
+  if (!deposit.consumed) return '';
+  if (deposit.status === 'refunded') return 'Refunded';
+  if (deposit.status === 'claimed') return 'Claimed';
+  return 'Settled';
+}
+
+function depositStatus(deposit: InboxDeposit) {
+  if (deposit.consumed) return settledLabel(deposit) || 'Settled';
+  return deposit.claimable ? 'Claimable' : 'Pending';
+}
+
+function assetSubtitle(balance: WalletBalance) {
+  if (balance.isNative) return 'Stellar Lumens';
+  return balance.issuer
+    ? `${balance.name} · ${shortAddress(balance.issuer)}`
+    : balance.name;
+}
+
+function LoginScreen({ login, notice }: { login: () => void; notice?: string }) {
+  return (
+    <main className="login-screen">
+      <header className="login-header">
+        <div className="brand">
+          <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
+          <span className="brand-name">handlepay<span>.</span></span>
+        </div>
+      </header>
+      <section className="login-copy">
+        <p className="overline">IDENTITY-ADDRESSED WALLET</p>
+        <h1>Your money,<br />at your handle.</h1>
+        <p className="login-lead">
+          Send and receive Stellar payments through the email and social accounts you
+          already use. Claim everything to a wallet only you control.
+        </p>
+        {notice ? (
+          <p className="login-notice" role="status">{notice}</p>
+        ) : null}
+        <button className="btn btn-primary btn-lg login-button" onClick={login}>
+          Continue to wallet
+          <Icon name="send" size={18} />
+        </button>
+        <div className="login-points">
+          <span><Icon name="shield" size={15} />Non-custodial</span>
+          <span><Icon name="link" size={15} />Identity payments</span>
+          <span><Icon name="spark" size={15} />Built on Stellar</span>
+        </div>
+      </section>
+      <section className="login-visual" aria-hidden="true">
+        <div className="preview-stack">
+          <div className="preview-card">
+            <div className="preview-card-head">
+              <span>Total balance</span>
+              <span>Stellar</span>
+            </div>
+            <div className="preview-total">$1,998.60</div>
+            <div className="preview-address">G7XK…9Q2M</div>
+            <div className="preview-handles">
+              <div className="preview-handle">
+                <span className="preview-handle-icon"><ProviderLogo type="google_oauth" size={14} /></span>
+                <span className="preview-handle-copy">
+                  <strong>maya@gmail.com</strong>
+                  <small>Google</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon"><ProviderLogo type="github_oauth" size={14} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@maya-dev</strong>
+                  <small>GitHub</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon"><ProviderLogo type="discord_oauth" size={14} /></span>
+                <span className="preview-handle-copy">
+                  <strong>maya</strong>
+                  <small>Discord</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon"><ProviderLogo type="twitter_oauth" size={13} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@mayapays</strong>
+                  <small>X / Twitter</small>
+                </span>
+              </div>
+            </div>
+            <div className="preview-actions">
+              <span>↗ Send</span>
+              <span>↙ Receive</span>
+              <span>▤ Inbox</span>
+            </div>
+          </div>
+          <div className="preview-list">
+            <div className="preview-row">
+              <span className="preview-token-logo">
+                <TokenLogo symbol="XLM" size={34} />
+              </span>
+              <div>
+                <strong>XLM</strong>
+                <small>Stellar Lumens</small>
+              </div>
+              <span>
+                <strong>1,240.00</strong>
+                <small>$149.20</small>
+              </span>
+            </div>
+            <div className="preview-row">
+              <span className="preview-token-logo">
+                <TokenLogo symbol="USDC" size={34} />
+              </span>
+              <div>
+                <strong>USDC</strong>
+                <small>USD Coin</small>
+              </div>
+              <span>
+                <strong>1,099.40</strong>
+                <small>$1,099.40</small>
+              </span>
+            </div>
+            <div className="preview-row">
+              <span className="preview-token-logo">
+                <TokenLogo symbol="USDT" size={34} />
+              </span>
+              <div>
+                <strong>USDT</strong>
+                <small>Tether USD</small>
+              </div>
+              <span>
+                <strong>750.00</strong>
+                <small>$750.00</small>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function StatusScreen({ message, detail }: { message: string; detail?: string }) {
+  return (
+    <main className="status-screen">
+      <div className="status-card">
+        <div className="spinner" aria-hidden="true" />
+        <p className="overline">HANDLEPAY</p>
+        <h1>{message}</h1>
+        {detail ? <p>{detail}</p> : null}
+      </div>
+    </main>
+  );
+}
+
+type SendSuccess = {
+  amount: string;
+  fee: string | null;
+  total: string;
+  symbol: string;
+  identityType: IdentityTypeName;
+  identityValue: string;
+  txHash: string;
+};
+
+type ActionSuccess = {
+  mode?: 'claim' | 'refund';
+  count: number;
+  txHash: string;
+  groups: Array<{ symbol: string; amount: string; fee: string | null }>;
+};
+
+type ErrorDialogState = { title: string; message: string };
+
+function receiptNetworkLabel() {
+  return networkDisplayName(config.stellarNetwork);
+}
+
+function buildSendReceipt(data: SendSuccess): ReceiptData {
+  const credential = shortCredentialValue(data.identityType, data.identityValue);
+  const isWallet = data.identityType === 'wallet';
+  const lines: ReceiptLine[] = [
+    {
+      label: isWallet ? 'Recipient wallet' : 'Recipient',
+      value: isWallet
+        ? data.identityValue
+        : `${displayIdentity(data.identityType)} · ${credential}`,
+      mono: isWallet,
+    },
+  ];
+  if (data.fee) {
+    lines.push({ label: 'Protocol fee', value: `${data.fee} ${data.symbol}` });
+  }
+  lines.push({ label: 'Total paid', value: `${data.total} ${data.symbol}` });
+  lines.push({
+    label: 'Date & time',
+    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+  });
+  lines.push({ label: 'Status', value: isWallet ? 'Completed' : 'Sent' });
+  lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
+  return {
+    overline: isWallet ? 'DIRECT TRANSFER SENT' : 'PAYMENT SENT',
+    amount: `${data.amount} ${data.symbol}`,
+    subtitle: isWallet
+      ? `Sent to ${shortAddress(data.identityValue)}`
+      : `Sent to ${displayIdentity(data.identityType)} · ${credential}`,
+    symbol: data.symbol,
+    status: isWallet ? 'Completed' : 'Sent',
+    lines,
+    txHash: data.txHash,
+    network: receiptNetworkLabel(),
+    generatedAt: new Date(),
+  };
+}
+
+function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): ReceiptData {
+  if (data.mode === 'refund') {
+    const group = data.groups[0];
+    const lines: ReceiptLine[] = [
+      {
+        label: 'Refunded',
+        value: group ? `${group.amount} ${group.symbol}` : '—',
+      },
+    ];
+    if (group?.fee) {
+      lines.push({
+        label: `Protocol fee retained (${group.symbol})`,
+        value: `${group.fee} ${group.symbol}`,
+      });
+    }
+    if (walletAddress) {
+      lines.push({ label: 'Wallet', value: walletAddress, mono: true });
+    }
+    lines.push({
+      label: 'Date & time',
+      value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+    });
+    lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
+    return {
+      overline: 'PAYMENT REFUNDED',
+      amount: group ? `${group.amount} ${group.symbol}` : 'Payment refunded',
+      subtitle: walletAddress
+        ? `Returned to ${shortAddress(walletAddress)}`
+        : 'Returned to your Stellar wallet',
+      symbol: group?.symbol ?? data.groups[0]?.symbol ?? 'XLM',
+      status: 'Completed',
+      lines,
+      txHash: data.txHash,
+      network: receiptNetworkLabel(),
+      generatedAt: new Date(),
+    };
+  }
+  const single = data.groups.length === 1 ? data.groups[0] : null;
+  const lines: ReceiptLine[] = data.groups.map((group) => ({
+    label: data.groups.length > 1 ? `Claimed (${group.symbol})` : 'Claimed',
+    value: `${group.amount} ${group.symbol}`,
+  }));
+  for (const group of data.groups) {
+    if (group.fee) {
+      lines.push({
+        label: `Claim all fee (${group.symbol})`,
+        value: `${group.fee} ${group.symbol}`,
+      });
+    }
+  }
+  if (walletAddress) {
+    lines.push({ label: 'Wallet', value: walletAddress, mono: true });
+  }
+  lines.push({
+    label: 'Date & time',
+    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+  });
+  lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
+  return {
+    overline: data.count > 1 ? 'CLAIM ALL COMPLETE' : 'PAYMENT CLAIMED',
+    amount: single ? `${single.amount} ${single.symbol}` : `${data.count} payments`,
+    subtitle: walletAddress
+      ? `Added to ${shortAddress(walletAddress)}`
+      : 'Added to your Stellar wallet',
+    symbol: single?.symbol ?? data.groups[0]?.symbol ?? 'XLM',
+    status: 'Completed',
+    lines,
+    txHash: data.txHash,
+    network: receiptNetworkLabel(),
+    generatedAt: new Date(),
+  };
+}
+
+function buildActivityReceipt(
+  item: WalletActivity,
+  credential: StoredCredential | null,
+  walletAddress?: string | null,
+): ReceiptData | null {
+  const txHash = activityTxHash(item);
+  if (!txHash) return null;
+  const decimals = item.token_decimals ?? 7;
+  const symbol = assetSymbol(item);
+  const isSent = item.direction === 'sent';
+  const isClaim = item.kind === 'claim';
+  const isTransfer = item.kind === 'transfer';
+  const isRefund = isSent && !isClaim && !isTransfer && item.status === 'refunded';
+  const type = credential?.type ?? activityIdentityType(item) ?? 'wallet';
+  const typeLabel = displayIdentity(type);
+  const credentialLabel = credential
+    ? shortCredentialValue(credential.type, credential.value)
+    : '';
+  const displayAmount = formatUnits(activityDisplayAmount(item), decimals);
+  const fee =
+    isSent && item.fee_amount && item.fee_amount !== '0'
+      ? formatUnits(item.fee_amount, decimals)
+      : null;
+  const total =
+    isSent && item.amount && item.amount !== activityDisplayAmount(item)
+      ? formatUnits(item.amount, decimals)
+      : null;
+
+  let overline = isClaim
+    ? 'PAYMENT CLAIMED'
+    : isRefund
+      ? 'PAYMENT REFUNDED'
+      : isSent
+        ? 'PAYMENT SENT'
+        : 'PAYMENT RECEIVED';
+  let subtitle = isClaim
+    ? walletAddress
+      ? `Added to ${shortAddress(walletAddress)}`
+      : 'Added to your Stellar wallet'
+    : isRefund
+      ? walletAddress
+        ? `Returned to ${shortAddress(walletAddress)}`
+        : 'Returned to your Stellar wallet'
+      : isTransfer
+        ? isSent
+          ? `Sent to ${shortAddress(item.counterparty_address ?? '')}`
+          : `Received from ${shortAddress(item.counterparty_address ?? '')}`
+        : isSent
+          ? `Sent to ${typeLabel}${credentialLabel ? ` · ${credentialLabel}` : ''}`
+          : `Received via ${typeLabel}${credentialLabel ? ` · ${credentialLabel}` : ''}`;
+  if (isTransfer) {
+    overline = isSent ? 'DIRECT TRANSFER SENT' : 'PAYMENT RECEIVED';
+  }
+  if (subtitle.endsWith(' · ')) subtitle = subtitle.slice(0, -3);
+
+  const lines: ReceiptLine[] = [];
+  if (isRefund) {
+    lines.push({ label: 'Refunded', value: `${displayAmount} ${symbol}` });
+    if (fee) {
+      lines.push({ label: 'Protocol fee retained', value: `${fee} ${symbol}` });
+    }
+  } else {
+    if (isSent && fee) {
+      lines.push({ label: 'Protocol fee', value: `${fee} ${symbol}` });
+    }
+    if (isSent && total) {
+      lines.push({ label: 'Total paid', value: `${total} ${symbol}` });
+    }
+  }
+  if (isTransfer) {
+    lines.push({
+      label: isSent ? 'Recipient wallet' : 'Sender wallet',
+      value: item.counterparty_address ?? '',
+      mono: true,
+    });
+  } else if (isClaim) {
+    lines.push({
+      label: 'Wallet',
+      value: walletAddress || 'Your Stellar wallet',
+      mono: Boolean(walletAddress),
+    });
+  } else {
+    lines.push({
+      label: isSent ? 'Recipient' : 'Sender',
+      value: isSent
+        ? credential?.value ?? `${typeLabel} identity`
+        : shortAddress(item.funder_address),
+      mono: !isSent,
+    });
+  }
+  lines.push({
+    label: 'Date & time',
+    value: formatDepositDate(item.funded_at) || '—',
+  });
+  lines.push({ label: 'Status', value: activityStatus(item, walletAddress) });
+  lines.push({ label: 'Transaction hash', value: txHash, mono: true });
+
+  return {
+    overline,
+    amount: `${displayAmount} ${symbol}`,
+    subtitle,
+    symbol,
+    status: activityStatus(item, walletAddress),
+    lines,
+    txHash,
+    network: receiptNetworkLabel(),
+    generatedAt: new Date(),
+  };
+}
+
+function formatUserError(error: unknown, fallback: string): string {
+  const raw =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === 'string'
+        ? error.trim()
+        : '';
+  if (!raw) return fallback;
+  if (
+    /user (rejected|denied|cancelled|canceled)|rejected by user|request rejected|user canceled|user cancelled/i.test(
+      raw,
+    )
+  ) {
+    return 'The request was cancelled before it was completed. No funds were moved.';
+  }
+  if (/failed to fetch|networkerror|network request failed|load failed|fetch failed/i.test(raw)) {
+    return 'The wallet service could not be reached. Check your internet connection and try again.';
+  }
+  if (/account not found/i.test(raw)) {
+    return 'Your Stellar account needs a small XLM balance to activate before it can send or claim.';
+  }
+  if (/^Transaction failed:|^Transaction submission failed:|Bad union switch|HostError|Error\(/i.test(raw)) {
+    return 'The Stellar transaction could not be completed. No funds were moved. Refresh and try again.';
+  }
+  return raw.length > 320 ? `${raw.slice(0, 317)}…` : raw;
+}
+
+function sendAmountError(
+  raw: string,
+  balance: WalletBalance | null,
+  walletTransfer: boolean,
+  feeBps: number,
+  feeKnown: boolean,
+): string | null {
+  if (!balance) return 'You need a funded asset before sending.';
+  if (!raw.trim()) return 'Enter an amount to send.';
+  let netStroops: bigint;
+  let availableStroops: bigint;
+  try {
+    netStroops = parsePositiveAmount(raw);
+    availableStroops = parsePositiveAmount(balance.amount);
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Enter a valid amount.';
+  }
+  if (walletTransfer) {
+    return netStroops > availableStroops
+      ? `Amount exceeds your available ${balance.code} balance.`
+      : null;
+  }
+  if (feeKnown) {
+    const grossStroops = grossForNetAmount(netStroops, feeBps);
+    if (grossStroops > availableStroops) {
+      return `Amount plus the ${formatFeeBps(feeBps)} fee exceeds your available ${balance.code} balance.`;
+    }
+  } else if (netStroops > availableStroops) {
+    return `Amount exceeds your available ${balance.code} balance.`;
+  }
+  return null;
+}
+
+type StoredCredential = { type: string; value: string };
+type BeneficiaryIdentity = { type: IdentityTypeName; value: string };
+type Beneficiary = {
+  id: string;
+  name: string;
+  identities: BeneficiaryIdentity[];
+  updatedAt: number;
+};
+type WalletCache = {
+  address: string;
+  network: string;
+  updatedAt: number;
+  balances: WalletBalances | null;
+  inbox: WalletInbox | null;
+  activity: WalletActivity[];
+  activitySynced: boolean;
+  feePolicy: FeePolicy | null;
+  sentCredentials: Record<string, StoredCredential>;
+  lastIdentityType?: IdentityTypeName;
+  beneficiaries: Beneficiary[];
+};
+
+const WALLET_CACHE_KEY = 'handlepay-wallet-cache-v1';
+
+function isIdentityTypeName(value: unknown): value is IdentityTypeName {
+  return (
+    typeof value === 'string' &&
+    IDENTITY_TYPES.some((item) => item.name === value)
+  );
+}
+
+function sanitizeBeneficiaries(value: unknown): Beneficiary[] {
+  if (!Array.isArray(value)) return [];
+  const result: Beneficiary[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!id || !name || !Array.isArray(item.identities)) continue;
+    const seen = new Set<string>();
+    const identities: BeneficiaryIdentity[] = [];
+    for (const rawIdentity of item.identities) {
+      if (!isRecord(rawIdentity)) continue;
+      if (!isIdentityTypeName(rawIdentity.type)) continue;
+      if (typeof rawIdentity.value !== 'string' || !rawIdentity.value) continue;
+      const key = `${rawIdentity.type}:${rawIdentity.value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      identities.push({ type: rawIdentity.type, value: rawIdentity.value });
+    }
+    if (!identities.length) continue;
+    result.push({
+      id,
+      name,
+      identities,
+      updatedAt: Number(item.updatedAt) || Date.now(),
+    });
+  }
+  return result;
+}
+
+function newBeneficiaryId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return `beneficiary-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function beneficiaryIdentityKey(identity: BeneficiaryIdentity) {
+  return `${identity.type}:${identity.value}`;
+}
+
+function beneficiaryNameFallback(identity: BeneficiaryIdentity) {
+  return shortCredentialValue(identity.type, identity.value) || displayIdentity(identity.type);
+}
+
+function saveBeneficiaryIdentity(
+  beneficiaries: Beneficiary[],
+  rawName: string,
+  identity: BeneficiaryIdentity,
+  targetId: string | null,
+): Beneficiary[] {
+  const trimmedName = rawName.trim();
+  const now = Date.now();
+  let resolvedId =
+    targetId && beneficiaries.some((item) => item.id === targetId) ? targetId : null;
+  if (!resolvedId) {
+    const existing = beneficiaries.find((item) =>
+      item.identities.some((entry) => beneficiaryIdentityKey(entry) === beneficiaryIdentityKey(identity)),
+    );
+    resolvedId = existing?.id ?? null;
+  }
+  if (!resolvedId) {
+    return [
+      ...beneficiaries,
+      {
+        id: newBeneficiaryId(),
+        name: trimmedName || beneficiaryNameFallback(identity),
+        identities: [identity],
+        updatedAt: now,
+      },
+    ];
+  }
+  const key = beneficiaryIdentityKey(identity);
+  return beneficiaries
+    .map((item) => {
+      if (item.id !== resolvedId) {
+        const identities = item.identities.filter(
+          (entry) => beneficiaryIdentityKey(entry) !== key,
+        );
+        if (identities.length === item.identities.length) return item;
+        return identities.length
+          ? { ...item, identities, updatedAt: now }
+          : null;
+      }
+      const alreadyIncluded = item.identities.some(
+        (entry) => beneficiaryIdentityKey(entry) === key,
+      );
+      return {
+        ...item,
+        name: trimmedName || item.name,
+        identities: alreadyIncluded ? item.identities : [...item.identities, identity],
+        updatedAt: now,
+      };
+    })
+    .filter((item): item is Beneficiary => item !== null);
+}
+
+function readWalletCache(
+  address: string,
+  network: string,
+): WalletCache | null {
+  try {
+    const raw = localStorage.getItem(WALLET_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WalletCache>;
+    if (parsed.address !== address || parsed.network !== network) return null;
+    return {
+      address,
+      network,
+      updatedAt: Number(parsed.updatedAt) || Date.now(),
+      balances: parsed.balances ?? null,
+      inbox: parsed.inbox ?? null,
+      activity: Array.isArray(parsed.activity) ? parsed.activity : [],
+      activitySynced: Boolean(parsed.activitySynced),
+      feePolicy: parsed.feePolicy ?? null,
+      sentCredentials: parsed.sentCredentials ?? {},
+      lastIdentityType: isIdentityTypeName(parsed.lastIdentityType)
+        ? parsed.lastIdentityType
+        : undefined,
+      beneficiaries: sanitizeBeneficiaries(parsed.beneficiaries),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeWalletCache(cache: WalletCache) {
+  try {
+    localStorage.setItem(WALLET_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Private browsing or storage quotas can reject writes; cached UI is best-effort.
+  }
+}
+
+function clearWalletCache() {
+  try {
+    localStorage.removeItem(WALLET_CACHE_KEY);
+  } catch {
+    // Ignore storage access failures.
+  }
+}
+
+type ActivityDayGroup = {
+  key: string;
+  label: string;
+  dateLabel: string;
+  items: WalletActivity[];
+};
+
+function activityDate(fundedAt: string): Date | null {
+  const seconds = Number(fundedAt);
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function dayKey(date: Date) {
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+function formatActivityDayLabel(date: Date) {
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dateStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((todayStart - dateStart) / 86_400_000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+  }).format(date);
+}
+
+function formatActivityDayDate(date: Date) {
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(date);
+}
+
+function formatActivityTime(fundedAt: string) {
+  const date = activityDate(fundedAt);
+  if (!date) return '';
+  return new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date);
+}
+
+function formatActivityWhen(fundedAt: string) {
+  const date = activityDate(fundedAt);
+  if (!date) return '';
+  const day = formatActivityDayLabel(date);
+  const time = formatActivityTime(fundedAt);
+  return time ? `${day}, ${time}` : day;
+}
+
+function groupActivitiesByDay(items: WalletActivity[]): ActivityDayGroup[] {
+  const groups = new Map<string, { date: Date | null; items: WalletActivity[] }>();
+  for (const item of items) {
+    const date = activityDate(item.funded_at);
+    const key = date ? dayKey(date) : 'unknown';
+    const existing = groups.get(key);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      groups.set(key, { date, items: [item] });
+    }
+  }
+  return Array.from(groups.entries()).map(([key, group]) => ({
+    key,
+    label: group.date ? formatActivityDayLabel(group.date) : 'Unknown date',
+    dateLabel: group.date ? formatActivityDayDate(group.date) : '',
+    items: group.items,
+  }));
+}
+
+function shortCredentialValue(type: string, value: string) {
+  if (type === 'wallet') return shortAddress(value);
+  return displayIdentityValue(type, value);
+}
+
+function resolveActivityCredential(
+  item: WalletActivity,
+  sentCredentials: Record<string, StoredCredential>,
+  linkedIdentityHashes: Map<string, StoredCredential>,
+): StoredCredential | null {
+  if (item.kind === 'transfer' && item.counterparty_address) {
+    return { type: 'wallet', value: item.counterparty_address };
+  }
+  if (item.direction === 'sent' && item.reference) {
+    const sent = sentCredentials[item.reference];
+    if (sent) return sent;
+  }
+  if (item.identity_hash) {
+    const linked = linkedIdentityHashes.get(item.identity_hash.trim().toLowerCase());
+    if (linked) return linked;
+  }
+  return null;
+}
+
+function activityTxHash(item: WalletActivity) {
+  const txHash = item.tx_hash?.trim();
+  if (txHash) return txHash;
+  if (item.kind === 'transfer' || item.kind === 'claim') {
+    return item.reference?.trim() ?? '';
+  }
+  return '';
+}
+
+function activityRefundDeadline(item: WalletActivity) {
+  if (item.kind === 'transfer' || item.kind === 'claim') return null;
+  if (item.refund_deadline) {
+    const serverDeadline = Number(item.refund_deadline);
+    if (Number.isFinite(serverDeadline) && serverDeadline > 0) {
+      return serverDeadline;
+    }
+  }
+  const windowSeconds = Number(item.refund_window);
+  const fundedAt = Number(item.funded_at);
+  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return null;
+  if (!Number.isFinite(fundedAt) || fundedAt <= 0) return null;
+  return fundedAt + windowSeconds;
+}
+
+function activityRefundRecipient(item: WalletActivity) {
+  if (item.kind === 'transfer' || item.kind === 'claim') return null;
+  return item.refunder_address || item.funder_address || null;
+}
+
+function activityIsRefundable(item: WalletActivity, address?: string | null) {
+  if (!address) return false;
+  if (item.direction !== 'sent') return false;
+  if (item.kind === 'transfer' || item.kind === 'claim') return false;
+  if (item.consumed || item.status !== 'funded') return false;
+  if (activityRefundRecipient(item) !== address) return false;
+  const deadline = activityRefundDeadline(item);
+  if (deadline === null) return false;
+  return Math.floor(Date.now() / 1000) > deadline;
+}
+
+function ActivityDetail({
+  item,
+  credential,
+  hideAmounts,
+  walletAddress,
+  refundingId,
+  onRefund,
+}: {
+  item: WalletActivity;
+  credential: StoredCredential | null;
+  hideAmounts: boolean;
+  walletAddress: string | null;
+  refundingId: string | null;
+  onRefund: (item: WalletActivity) => void;
+}) {
+  const type = credential?.type ?? activityIdentityType(item) ?? 'wallet';
+  const identityLabel = displayIdentity(type);
+  const identityValue =
+    type === 'wallet'
+      ? ''
+      : credential
+        ? shortCredentialValue(credential.type, credential.value)
+        : '';
+  const isSent = item.direction === 'sent';
+  const symbol = assetSymbol(item);
+  const amount = formatUnits(activityDisplayAmount(item), item.token_decimals);
+  const fee =
+    item.fee_amount && item.fee_amount !== '0'
+      ? formatUnits(item.fee_amount, item.token_decimals)
+      : null;
+  const total =
+    isSent &&
+    item.amount &&
+    item.amount !== activityDisplayAmount(item)
+      ? formatUnits(item.amount, item.token_decimals)
+      : null;
+  const deadline = activityRefundDeadline(item);
+  const refundable = activityIsRefundable(item, walletAddress);
+  const txHash = activityTxHash(item);
+  const receipt = buildActivityReceipt(item, credential, walletAddress);
+  const [receiptNotice, setReceiptNotice] = useState('');
+  const counterpartyFull =
+    item.kind === 'transfer'
+      ? item.counterparty_address ?? ''
+      : isSent
+        ? credential?.value ?? ''
+        : item.funder_address;
+  const counterpartyDisplay =
+    item.kind === 'transfer'
+      ? shortAddress(counterpartyFull)
+      : isSent
+        ? credential
+          ? shortCredentialValue(credential.type, credential.value)
+          : `${identityLabel} identity`
+        : shortAddress(counterpartyFull);
+
+  return (
+    <div className="activity-detail" id={`activity-detail-${item.deposit_id}`}>
+      <div className="activity-detail-grid">
+        <div className="activity-detail-item">
+          <span>Amount</span>
+          <strong>
+            <TokenLogo symbol={symbol} size={14} />
+            {hideAmounts ? HIDDEN_AMOUNT : amount} {symbol}
+          </strong>
+        </div>
+        {fee && isSent ? (
+          <div className="activity-detail-item">
+            <span>
+              {item.status === 'refunded' ? 'Protocol fee retained' : 'Protocol fee'}
+            </span>
+            <strong>
+              <TokenLogo symbol={symbol} size={14} />
+              {hideAmounts ? HIDDEN_AMOUNT : fee} {symbol}
+            </strong>
+          </div>
+        ) : null}
+        {total ? (
+          <div className="activity-detail-item">
+            <span>Total paid</span>
+            <strong>
+              <TokenLogo symbol={symbol} size={14} />
+              {hideAmounts ? HIDDEN_AMOUNT : total} {symbol}
+            </strong>
+          </div>
+        ) : null}
+        <div className="activity-detail-item">
+          <span>Identity</span>
+          <strong className="activity-detail-identity">
+            <ProviderLogo type={type} size={15} />
+            {identityLabel}
+            {identityValue ? ` · ${identityValue}` : ''}
+          </strong>
+        </div>
+        <div className="activity-detail-item">
+          <span>{isSent ? 'Recipient' : 'Sender'}</span>
+          <strong title={counterpartyFull || undefined}>{counterpartyDisplay || '—'}</strong>
+        </div>
+        <div className="activity-detail-item">
+          <span>Date &amp; time</span>
+          <strong>{formatDepositDate(item.funded_at) || '—'}</strong>
+        </div>
+        {deadline ? (
+          <div className="activity-detail-item">
+            <span>Refund window ends</span>
+            <strong>{formatDepositDate(String(deadline))}</strong>
+          </div>
+        ) : null}
+        <div className="activity-detail-item">
+          <span>Status</span>
+          <strong>{activityStatus(item, walletAddress)}</strong>
+        </div>
+      </div>
+      {refundable ? (
+        <div className="activity-refund-panel">
+          <div>
+            <strong>Refund available</strong>
+            <small>
+              Return {hideAmounts ? HIDDEN_AMOUNT : amount} {symbol} to your wallet.
+              {fee
+                ? ` The protocol fee of ${hideAmounts ? HIDDEN_AMOUNT : fee} ${symbol} is retained.`
+                : ' No protocol fee applies.'}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={refundingId !== null}
+            onClick={() => onRefund(item)}
+          >
+            {refundingId === item.deposit_id
+              ? 'Refunding…'
+              : hideAmounts
+                ? 'Refund payment'
+                : `Refund ${amount} ${symbol}`}
+          </button>
+        </div>
+      ) : null}
+      {deadline && !item.consumed ? (
+        <p className="activity-detail-explainer">
+          {refundable
+            ? 'The refund window has ended. You can refund this unclaimed payment now; the recipient can still claim unless you refund it. Refunds return the net amount after the protocol fee.'
+            : 'Not automatic: after this time the sender can refund unclaimed funds. The recipient can still claim unless it is refunded. A refund returns the payment minus the protocol fee.'}
+        </p>
+      ) : null}
+      <div className="activity-detail-actions">
+        {txHash ? (
+          <a
+            className="activity-detail-link"
+            href={explorerTxUrl(txHash)}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <Icon name="link" size={14} />
+            View transaction on explorer
+          </a>
+        ) : (
+          <span className="activity-detail-note">
+            Explorer link will appear once the transaction is indexed.
+          </span>
+        )}
+        {txHash && receipt ? (
+          <div className="activity-receipt-actions">
+            <SocialShareButton
+              className="btn btn-ghost btn-sm"
+              title="HandlePay payment"
+              text={
+                hideAmounts
+                  ? 'HandlePay transaction on Stellar'
+                  : receiptShareSummary(receipt)
+              }
+              url={explorerTxUrl(txHash)}
+              onNotice={setReceiptNotice}
+            />
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                void shareReceiptPng(
+                  receipt,
+                  `handlepay-receipt-${txHash.slice(0, 8)}.png`,
+                  'HandlePay receipt',
+                  `${receipt.amount} · ${receipt.overline}`,
+                )
+                  .then((result) => {
+                    if (result === 'downloaded') {
+                      setReceiptNotice('Receipt image downloaded. Attach it to share it.');
+                    } else if (result === 'shared') {
+                      setReceiptNotice('');
+                    }
+                  })
+                  .catch(() =>
+                    setReceiptNotice('Could not create the receipt image.'),
+                  );
+              }}
+            >
+              <Icon name="share" size={14} />
+              Share PNG
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                void downloadReceiptPng(
+                  receipt,
+                  `handlepay-receipt-${txHash.slice(0, 8)}.png`,
+                )
+                  .then(() => setReceiptNotice('PNG receipt downloaded.'))
+                  .catch(() =>
+                    setReceiptNotice('Could not create the receipt image.'),
+                  );
+              }}
+            >
+              <Icon name="download" size={14} />
+              PNG receipt
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                void downloadReceiptPdf(
+                  receipt,
+                  `handlepay-receipt-${txHash.slice(0, 8)}.pdf`,
+                )
+                  .then(() => setReceiptNotice('PDF receipt downloaded.'))
+                  .catch(() =>
+                    setReceiptNotice('Could not create the PDF receipt.'),
+                  );
+              }}
+            >
+              <Icon name="download" size={14} />
+              PDF receipt
+            </button>
+          </div>
+        ) : null}
+        {receiptNotice ? (
+          <span className="activity-detail-note" role="status">
+            {receiptNotice}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function receiveQrTargets(address: string | null, identities: LinkedIdentityView[]) {
+  const targets: {
+    key: string;
+    type: IdentityTypeName;
+    value: string;
+    label: string;
+    display: string;
+  }[] = [];
+  if (address && isValidStellarPublicKey(address)) {
+    targets.push({
+      key: `wallet:${address}`,
+      type: 'wallet',
+      value: address,
+      label: 'Wallet address',
+      display: address,
+    });
+  }
+  const seen = new Set<string>();
+  for (const identity of identities) {
+    if (identity.type === 'wallet') continue;
+    const spec = IDENTITY_TYPES.find((item) => item.name === identity.type);
+    if (!spec) continue;
+    const value = identity.value.trim();
+    if (!value) continue;
+    const type = spec.name;
+    const canonical = normalizeIdentityValue(type, value);
+    const key = `${type}:${canonical}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      key,
+      type,
+      value,
+      label: spec.label,
+      display: displayIdentityValue(type, value),
+    });
+  }
+  return targets;
+}
+
+function validateQrAmount(raw: string) {
+  const value = raw.trim();
+  if (!value) return '';
+  if (value.length > 32 || !/^\d+(?:\.\d{1,7})?$/.test(value)) {
+    return 'Enter a positive amount with up to 7 decimals.';
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 'Amount must be greater than zero.';
+  }
+  if (parsed > 1_000_000_000_000) return 'Amount is too large.';
+  return '';
+}
+
+function qrAssetLabel(code: string) {
+  return code.toUpperCase() === 'USDT0' ? 'USDT' : code;
+}
+
+function downloadDataUrl(dataUrl: string, filename: string) {
+  const link = document.createElement('a');
+  link.href = dataUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+async function copyTextToClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  const field = document.createElement('textarea');
+  field.value = value;
+  field.style.position = 'fixed';
+  field.style.opacity = '0';
+  document.body.appendChild(field);
+  field.select();
+  const copied = document.execCommand('copy');
+  field.remove();
+  if (!copied) throw new Error('copy failed');
+}
+
+function ReceiveQrPanel({
+  address,
+  identities,
+  onScannedLink,
+}: {
+  address: string | null;
+  identities: LinkedIdentityView[];
+  onScannedLink: (parsed: ParsedPaymentLink) => void;
+}) {
+  const targets = receiveQrTargets(address, identities);
+  const [selectedKey, setSelectedKey] = useState('');
+  const [amount, setAmount] = useState('');
+  const [asset, setAsset] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrError, setQrError] = useState('');
+  const [actionMessage, setActionMessage] = useState('');
+  const [readerBusy, setReaderBusy] = useState(false);
+  const [readerError, setReaderError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeTarget =
+    targets.find((target) => target.key === selectedKey) ?? targets[0] ?? null;
+  const assetOptions = Array.from(
+    new Set(['XLM', ...config.autoTrustAssets.map((item) => item.code.toUpperCase())]),
+  );
+  const amountError = validateQrAmount(amount);
+  const link =
+    activeTarget && !amountError
+      ? buildPaymentLink({
+          identityType: activeTarget.type,
+          identityValue: activeTarget.value,
+          amount: amount.trim() || undefined,
+          asset: asset || undefined,
+        })
+      : '';
+  const qrLoading = Boolean(link) && !qrDataUrl && !qrError;
+  const receiveShareText =
+    amount.trim() && !amountError
+      ? `Pay me ${amount.trim()}${asset ? ` ${qrAssetLabel(asset)}` : ''} on HandlePay`
+      : asset
+        ? `Pay me in ${qrAssetLabel(asset)} on HandlePay`
+        : 'Pay me on HandlePay';
+
+  useEffect(() => {
+    let active = true;
+    if (!link) {
+      setQrDataUrl('');
+      setQrError('');
+      return;
+    }
+    setQrDataUrl('');
+    setQrError('');
+    makeQrDataUrl(link, 512)
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!active) return;
+        setQrDataUrl('');
+        setQrError('Could not generate the QR code. Try again.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [link]);
+
+  async function shareQrImage() {
+    if (!qrDataUrl || !activeTarget) return;
+    setActionMessage('');
+    const safeValue = activeTarget.value.replace(/[^A-Za-z0-9]+/g, '-').slice(0, 32);
+    const filename = `handlepay-${activeTarget.type}-${safeValue || 'qr'}.png`;
+    try {
+      const response = await fetch(qrDataUrl);
+      const blob = await response.blob();
+      const file = new File([blob], filename, { type: 'image/png' });
+      let canShareFile = false;
+      try {
+        canShareFile =
+          typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] });
+      } catch {
+        canShareFile = false;
+      }
+      if (canShareFile) {
+        await navigator.share({
+          files: [file],
+          title: 'HandlePay payment QR',
+          text: 'Scan or upload this QR to pay me on HandlePay.',
+        });
+        setActionMessage('QR code shared.');
+        return;
+      }
+      downloadDataUrl(qrDataUrl, filename);
+      setActionMessage('QR image downloaded. Attach it to share it.');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      setActionMessage('Could not share the QR image. Try downloading it instead.');
+    }
+  }
+
+  async function handleQrFile(file: File | undefined) {
+    if (!file) return;
+    setReaderBusy(true);
+    setReaderError('');
+    try {
+      const text = await decodeQrImageFile(file);
+      const parsed = parsePaymentUrl(text);
+      if (!parsed.hasAction) {
+        setReaderError(
+          parsed.issues[0] ?? 'This QR code does not contain a HandlePay payment link.',
+        );
+        return;
+      }
+      onScannedLink(parsed);
+    } catch (error) {
+      setReaderError(
+        error instanceof Error ? error.message : 'Could not read that QR image.',
+      );
+    } finally {
+      setReaderBusy(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  return (
+    <div className="receive-qr-grid">
+      <div className="qr-card">
+        <div className="qr-card-head">
+          <div>
+            <p className="overline">PAYMENT QR</p>
+            <h2>Get paid with a QR code</h2>
+          </div>
+          <span className="qr-card-icon" aria-hidden="true">
+            <Icon name="qr" size={20} />
+          </span>
+        </div>
+        <p className="qr-card-lead">
+          Choose which identity to receive to, then share the payment link, send the QR image,
+          or let someone upload it in HandlePay.
+        </p>
+
+        {targets.length ? (
+          <div
+            className="receive-target-grid"
+            role="radiogroup"
+            aria-label="Receiving identity"
+          >
+            {targets.map((target) => {
+              const selected = activeTarget?.key === target.key;
+              return (
+                <button
+                  key={target.key}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`receive-target ${selected ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedKey(target.key);
+                    setActionMessage('');
+                  }}
+                >
+                  <span className="qr-target-icon">
+                    {target.type === 'wallet' ? (
+                      <Icon name="wallet" size={18} />
+                    ) : (
+                      <ProviderLogo type={target.type} size={18} />
+                    )}
+                  </span>
+                  <span className="qr-target-copy">
+                    <strong>{target.label}</strong>
+                    <small>
+                      {target.type === 'wallet' ? shortAddress(target.value) : target.display}
+                    </small>
+                  </span>
+                  {selected ? (
+                    <span className="qr-target-check">
+                      <Icon name="check" size={14} />
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="empty-state compact">
+            <strong>No receiving identity yet</strong>
+            <p>Link an account in Profile or finish wallet setup to create a QR code.</p>
+          </div>
+        )}
+
+        {activeTarget ? (
+          <>
+            <div className="qr-stage">
+              {qrDataUrl ? (
+                <img
+                  className="qr-image"
+                  src={qrDataUrl}
+                  alt={`Payment QR for ${activeTarget.label} ${activeTarget.display}`}
+                />
+              ) : (
+                <div className="qr-placeholder">
+                  {amountError ? (
+                    <span>Fix the amount to update the QR code.</span>
+                  ) : qrError ? (
+                    <span>{qrError}</span>
+                  ) : (
+                    <>
+                      <span className="spinner" aria-hidden="true" />
+                      <span>{qrLoading ? 'Generating QR code…' : 'Preparing QR code…'}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <details className="qr-advanced">
+              <summary>Advanced · request an amount or token</summary>
+              <div className="qr-advanced-body">
+                <label htmlFor="qr-amount">
+                  <span>Amount (optional)</span>
+                  <input
+                    id="qr-amount"
+                    value={amount}
+                    onChange={(event) => {
+                      setAmount(event.target.value);
+                      setActionMessage('');
+                    }}
+                    inputMode="decimal"
+                    placeholder="Any amount"
+                    autoComplete="off"
+                    aria-invalid={amountError ? true : undefined}
+                  />
+                </label>
+                <label htmlFor="qr-asset">
+                  <span>Token (optional)</span>
+                  <select
+                    id="qr-asset"
+                    value={asset}
+                    onChange={(event) => {
+                      setAsset(event.target.value);
+                      setActionMessage('');
+                    }}
+                  >
+                    <option value="">Any token</option>
+                    {assetOptions.map((code) => (
+                      <option key={code} value={code}>
+                        {qrAssetLabel(code)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {amountError ? (
+                <p className="qr-field-error" role="alert">
+                  {amountError}
+                </p>
+              ) : (
+                <p className="qr-advanced-note">
+                  These details are prefilled for the sender when they scan or upload this
+                  QR image. They can still edit them before sending.
+                </p>
+              )}
+            </details>
+
+            <div className="qr-summary">
+              <span>Payment link</span>
+              <code>{link || 'Complete the fields above to generate a link.'}</code>
+            </div>
+
+            <div className="receive-qr-actions">
+              <SocialShareButton
+                className="btn btn-primary btn-sm"
+                title="Pay me on HandlePay"
+                text={receiveShareText}
+                url={link}
+                note="Social apps open with your HandlePay payment link. Use Share QR image to send the QR picture."
+                onNotice={setActionMessage}
+                disabled={!link || Boolean(amountError)}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void shareQrImage()}
+                disabled={!qrDataUrl || Boolean(amountError)}
+              >
+                <Icon name="share" size={14} />
+                Share QR image
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  if (!qrDataUrl || !activeTarget) return;
+                  const safeValue = activeTarget.value
+                    .replace(/[^A-Za-z0-9]+/g, '-')
+                    .slice(0, 32);
+                  downloadDataUrl(
+                    qrDataUrl,
+                    `handlepay-${activeTarget.type}-${safeValue || 'qr'}.png`,
+                  );
+                  setActionMessage('QR image downloaded.');
+                }}
+                disabled={!qrDataUrl || Boolean(amountError)}
+              >
+                <Icon name="download" size={14} />
+                Download PNG
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  if (!link) return;
+                  void copyTextToClipboard(link)
+                    .then(() => setActionMessage('Payment link copied.'))
+                    .catch(() => setActionMessage('Could not copy the payment link.'));
+                }}
+                disabled={!link || Boolean(amountError)}
+              >
+                <Icon name="copy" size={14} />
+                Copy link
+              </button>
+            </div>
+            {actionMessage ? (
+              <p className="qr-action-message" role="status">
+                {actionMessage}
+              </p>
+            ) : null}
+          </>
+        ) : null}
+      </div>
+
+      <div className="qr-reader-card">
+        <div className="qr-reader-head">
+          <span className="qr-reader-icon" aria-hidden="true">
+            <Icon name="scan" size={20} />
+          </span>
+          <div>
+            <p className="overline">PAY A QR</p>
+            <h2>Have a payment QR?</h2>
+          </div>
+        </div>
+        <p>
+          Upload a HandlePay QR image from your gallery or screenshots. We&apos;ll check the
+          details and open Send with the identity, amount, and token filled in.
+        </p>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          className="qr-file-input"
+          tabIndex={-1}
+          onChange={(event) => void handleQrFile(event.target.files?.[0])}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm qr-upload-button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={readerBusy}
+        >
+          <Icon name="scan" size={15} />
+          {readerBusy ? 'Reading QR image…' : 'Upload QR image'}
+        </button>
+        {readerError ? (
+          <p className="qr-reader-error" role="alert">
+            {readerError}
+          </p>
+        ) : (
+          <p className="qr-reader-note">
+            Valid HandlePay links prefill Send automatically. You can review and edit every
+            field before sending. Camera scanning is planned for the mobile app.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function WalletApp() {
+  const { ready, authenticated, login, logout } = usePrivy();
+  const { user, refreshUser } = useUser();
+  const { identityToken: hookIdentityToken } = useIdentityToken();
+  const { createWallet } = useCreateWallet();
+  const { signRawHash } = useSignRawHash();
+  const {
+    linkEmail,
+    linkGoogle,
+    linkTwitter,
+    linkDiscord,
+    linkGithub,
+    linkFarcaster,
+  } = useLinkAccount();
+  const { unlink: unlinkEmail } = useUnlinkEmail();
+  const { unlink: unlinkPhone } = useUnlinkPhone();
+  const { unlink: unlinkFarcaster } = useUnlinkFarcaster();
+  const { unlink: unlinkTelegram } = useUnlinkTelegram();
+  const { unlink: unlinkOAuth } = useUnlinkOAuth();
+
+  const [section, setSection] = useState<Section>('home');
+  const [profile, setProfile] = useState<WalletProfile | null>(null);
+  const [balances, setBalances] = useState<WalletBalance[]>([]);
+  const [totalUsd, setTotalUsd] = useState(0);
+  const [hasUnpricedBalances, setHasUnpricedBalances] = useState(false);
+  const [accountExists, setAccountExists] = useState(false);
+  const [inbox, setInbox] = useState<InboxDeposit[]>([]);
+  const [inboxSynced, setInboxSynced] = useState(false);
+  const [inboxFilter, setInboxFilter] = useState<'unclaimed' | 'all'>('unclaimed');
+  const [inboxPage, setInboxPage] = useState(1);
+  const [expandedActivityId, setExpandedActivityId] = useState<string | null>(null);
+  const [activity, setActivity] = useState<WalletActivity[]>([]);
+  const [activitySynced, setActivitySynced] = useState(false);
+  const [sendSuccess, setSendSuccess] = useState<SendSuccess | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<ActionSuccess | null>(null);
+  const [receiptMessage, setReceiptMessage] = useState('');
+  const [errorDialog, setErrorDialog] = useState<ErrorDialogState | null>(null);
+  const [feePolicy, setFeePolicy] = useState<FeePolicy | null>(null);
+  const [claimAllOpen, setClaimAllOpen] = useState(false);
+  const [portfolioDirection, setPortfolioDirection] = useState<
+    'all' | 'sent' | 'received' | 'refundable'
+  >('all');
+  const [portfolioToken, setPortfolioToken] = useState('all');
+  const [portfolioDatePreset, setPortfolioDatePreset] = useState<'all' | '7d' | '30d' | '90d' | 'custom'>('all');
+  const [portfolioFromDate, setPortfolioFromDate] = useState('');
+  const [portfolioToDate, setPortfolioToDate] = useState('');
+  const [portfolioPage, setPortfolioPage] = useState(1);
+  const [statementMenuOpen, setStatementMenuOpen] = useState(false);
+  const [statementPassword, setStatementPassword] = useState('');
+  const [pendingPaymentLink, setPendingPaymentLink] = useState<ParsedPaymentLink | null>(
+    () => readInitialPaymentLink(),
+  );
+  const [prefillNotice, setPrefillNotice] = useState('');
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [creatingWallet, setCreatingWallet] = useState(false);
+  const [walletError, setWalletError] = useState('');
+  const [walletAddressOverride, setWalletAddressOverride] = useState<string | null>(null);
+  const [unlinkingKey, setUnlinkingKey] = useState<string | null>(null);
+  const [fallbackIdentityToken, setFallbackIdentityToken] = useState<string | null>(null);
+  const [message, setMessage] = useState('');
+  const [copied, setCopied] = useState('');
+  const [idleLocked, setIdleLocked] = useState(false);
+  const [sendIdentityType, setSendIdentityType] = useState<IdentityTypeName>('email');
+  const [lastSendIdentityType, setLastSendIdentityType] = useState<IdentityTypeName>('email');
+  const [sendIdentityValue, setSendIdentityValue] = useState('');
+  const [sendIdentityTouched, setSendIdentityTouched] = useState(false);
+  const [beneficiaries, setBeneficiaries] = useState<Beneficiary[]>([]);
+  const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<string | null>(null);
+  const [beneficiaryMenuOpen, setBeneficiaryMenuOpen] = useState(false);
+  const [expandedBeneficiaryId, setExpandedBeneficiaryId] = useState<string | null>(null);
+  const [saveBeneficiary, setSaveBeneficiary] = useState(false);
+  const [showBeneficiarySave, setShowBeneficiarySave] = useState(false);
+  const [beneficiaryName, setBeneficiaryName] = useState('');
+  const [beneficiaryHelpOpen, setBeneficiaryHelpOpen] = useState(false);
+  const [sendAmount, setSendAmount] = useState('');
+  const [sendAmountTouched, setSendAmountTouched] = useState(false);
+  const [sendExpiryPreset, setSendExpiryPreset] = useState<ExpiryPreset>('7d');
+  const [sendCustomExpiryDays, setSendCustomExpiryDays] = useState('');
+  const [sendExpiryTouched, setSendExpiryTouched] = useState(false);
+  const [sendAdvancedOpen, setSendAdvancedOpen] = useState(false);
+  const [sendAssetKey, setSendAssetKey] = useState('XLM');
+  const [assetMenuOpen, setAssetMenuOpen] = useState(false);
+  const [identityMenuOpen, setIdentityMenuOpen] = useState(false);
+  const [sendState, setSendState] = useState('');
+  const [sendHoldActive, setSendHoldActive] = useState(false);
+  const [sendHoldProgress, setSendHoldProgress] = useState(0);
+  const [recipientPreview, setRecipientPreview] = useState<RecipientPreview | null>(null);
+  const [recipientPreviewLoading, setRecipientPreviewLoading] = useState(false);
+  const [sentCredentials, setSentCredentials] = useState<Record<string, StoredCredential>>({});
+  const [linkedIdentityHashes, setLinkedIdentityHashes] = useState<Map<string, StoredCredential>>(new Map());
+  const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [refundingId, setRefundingId] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    localStorage.getItem('handlepay-theme') === 'dark' ? 'dark' : 'light',
+  );
+  const [hideBalances, setHideBalances] = useState(() => {
+    try {
+      return localStorage.getItem('handlepay-hide-balances') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  function toggleHideBalances() {
+    setHideBalances((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem('handlepay-hide-balances', next ? '1' : '0');
+      } catch {
+        // Preference stays in memory when storage is unavailable.
+      }
+      return next;
+    });
+  }
+
+  function handleSignOut() {
+    setIdleLocked(false);
+    void logout();
+  }
+
+  const autoAttemptedUser = useRef<string | null>(null);
+  const copyTimer = useRef<number | null>(null);
+  const activityPollTimers = useRef<number[]>([]);
+  const assetMenuRef = useRef<HTMLDivElement | null>(null);
+  const identityMenuRef = useRef<HTMLDivElement | null>(null);
+  const beneficiaryMenuRef = useRef<HTMLDivElement | null>(null);
+  const beneficiaryHelpRef = useRef<HTMLSpanElement | null>(null);
+  const sendHoldFrame = useRef<number | null>(null);
+  const sendHoldTimeout = useRef<number | null>(null);
+  const sendHoldStartedAt = useRef<number | null>(null);
+  const cacheHydratedFor = useRef<string | null>(null);
+  const appliedPaymentLink = useRef(false);
+  const trustlinesAttemptedFor = useRef<string | null>(null);
+  const trustlineSync = useRef<{ address: string; promise: Promise<boolean> } | null>(null);
+  const identityToken = hookIdentityToken ?? fallbackIdentityToken;
+
+  const fallbackAddress = linkedStellarAddress(user?.linkedAccounts);
+  const address = profile?.stellarAddress ?? walletAddressOverride ?? fallbackAddress;
+  const privyIdentities = linkedIdentitiesFromPrivy(user?.linkedAccounts);
+  const privyEntries = privyIdentityEntries(user?.linkedAccounts);
+  const identitySeen = new Set<string>();
+  const linkedIdentities: LinkedIdentityView[] = [
+    ...(profile?.linkedIdentities ?? []),
+    ...privyIdentities,
+  ].filter((identity) => {
+    if (identity.type === 'wallet') return false;
+    const normalized = identity.type === 'phone' ? identity.value : asciiLower(identity.value);
+    const key = `${identity.type}:${normalized}`;
+    if (identitySeen.has(key)) return false;
+    identitySeen.add(key);
+    return true;
+  });
+  const linkedIdentitySignature = linkedIdentities
+    .map((identity) => `${identity.type}:${identity.value}`)
+    .join('\u0001');
+  const hasPrivyAccountList = Array.isArray(user?.linkedAccounts);
+  const profileIdentities: PrivyIdentityEntry[] = hasPrivyAccountList
+    ? privyEntries
+    : (profile?.linkedIdentities ?? [])
+        .filter((identity) => identity.type !== 'wallet')
+        .map((identity) => ({ ...identity, account: {} }));
+  const profileIdentity = profileIdentityFromAccounts(user?.linkedAccounts);
+  const currentAccountTypes = linkedAccountTypes(user?.linkedAccounts);
+  if (!hasPrivyAccountList) {
+    for (const identity of linkedIdentities) currentAccountTypes.add(identity.type);
+  }
+  const sendableBalances = balances.filter((balance) => {
+    const amount = Number(balance.amount);
+    return Number.isFinite(amount) && amount > 0;
+  });
+  const selectedSendBalance =
+    sendableBalances.find((balance) => balance.asset === sendAssetKey) ??
+    sendableBalances.find((balance) => balance.isNative) ??
+    sendableBalances[0] ??
+    null;
+  const selectedSendSymbol = selectedSendBalance?.code ?? 'XLM';
+
+  function applyBalances(next: WalletBalances) {
+    setBalances(next.balances);
+    setTotalUsd(next.totalUsd);
+    setHasUnpricedBalances(next.hasUnpricedBalances);
+    setAccountExists(next.accountExists);
+  }
+
+  function applyInbox(next: InboxDeposit[], synced: boolean) {
+    setInbox((current) => {
+      const previous = new Map(current.map((deposit) => [deposit.deposit_id, deposit]));
+      return next.map((deposit) => {
+        const prior = previous.get(deposit.deposit_id);
+        if (
+          prior &&
+          prior.status === 'claimed' &&
+          deposit.consumed &&
+          deposit.status === 'funded'
+        ) {
+          return { ...deposit, status: 'claimed' };
+        }
+        if (
+          prior &&
+          prior.status === 'refunded' &&
+          deposit.consumed &&
+          deposit.status === 'funded'
+        ) {
+          return { ...deposit, status: 'refunded' };
+        }
+        return deposit;
+      });
+    });
+    setInboxSynced(synced);
+  }
+
+  function applyActivity(next: WalletActivity[], synced: boolean) {
+    setActivity((current) => {
+      const persistedIds = new Set(next.map((item) => item.deposit_id));
+      const persistedRefs = new Set(
+        next
+          .filter(
+            (item) =>
+              item.direction === 'sent' &&
+              item.kind !== 'claim' &&
+              item.reference !== '',
+          )
+          .map((item) => item.reference),
+      );
+      const currentById = new Map(current.map((item) => [item.deposit_id, item]));
+      const mergedNext = next.map((item) => {
+        const prior = currentById.get(item.deposit_id);
+        if (
+          prior &&
+          prior.direction === 'received' &&
+          prior.status === 'claimed' &&
+          item.consumed &&
+          item.status === 'funded' &&
+          item.kind !== 'claim'
+        ) {
+          return { ...item, status: 'claimed' };
+        }
+        if (
+          prior &&
+          prior.direction === 'sent' &&
+          prior.status === 'refunded' &&
+          item.direction === 'sent' &&
+          item.kind !== 'claim'
+        ) {
+          return {
+            ...item,
+            consumed: true,
+            status: 'refunded',
+            claimable: false,
+            refundable: false,
+            tx_hash:
+              item.status === 'refunded' && item.tx_hash
+                ? item.tx_hash
+                : prior.tx_hash ?? item.tx_hash,
+          };
+        }
+        return item;
+      });
+      const pending = current.filter((item) => {
+        if (item.kind === 'claim' && item.deposit_id.startsWith('claim-')) {
+          return !persistedIds.has(item.deposit_id);
+        }
+        if (item.deposit_id.startsWith('pending-')) {
+          return !persistedRefs.has(item.reference);
+        }
+        return false;
+      });
+      return [...pending, ...mergedNext].sort(
+        (a, b) => Number(b.funded_at) - Number(a.funded_at),
+      );
+    });
+    setActivitySynced(synced);
+  }
+
+  function applyOptimisticClaim(deposits: InboxDeposit[], txHash: string) {
+    if (!deposits.length) return;
+    const claimedIds = new Set(deposits.map((deposit) => deposit.deposit_id));
+    const claimedAt = String(Math.floor(Date.now() / 1000));
+    setInbox((current) =>
+      current.map((deposit) =>
+        claimedIds.has(deposit.deposit_id)
+          ? { ...deposit, consumed: true, status: 'claimed', claimable: false }
+          : deposit,
+      ),
+    );
+    setActivity((current) => {
+      const updated = current.map((item) =>
+        claimedIds.has(item.deposit_id)
+          ? { ...item, consumed: true, status: 'claimed', claimable: false }
+          : item,
+      );
+      const claimRows: WalletActivity[] = deposits.map((deposit) => ({
+        ...deposit,
+        deposit_id: `claim-${deposit.deposit_id}`,
+        consumed: true,
+        status: 'claimed',
+        claimable: false,
+        funded_at: claimedAt,
+        direction: 'received',
+        reference: txHash,
+        kind: 'claim',
+        counterparty_address: null,
+        tx_hash: txHash,
+      }));
+      const claimIds = new Set(claimRows.map((item) => item.deposit_id));
+      return [...claimRows, ...updated.filter((item) => !claimIds.has(item.deposit_id))].sort(
+        (a, b) => Number(b.funded_at) - Number(a.funded_at),
+      );
+    });
+  }
+
+  function applyOptimisticRefund(depositId: string, txHash: string) {
+    setInbox((current) =>
+      current.map((deposit) =>
+        deposit.deposit_id === depositId
+          ? { ...deposit, consumed: true, status: 'refunded', claimable: false }
+          : deposit,
+      ),
+    );
+    setActivity((current) =>
+      current.map((item) =>
+        item.deposit_id === depositId
+          ? {
+              ...item,
+              consumed: true,
+              status: 'refunded',
+              claimable: false,
+              refundable: false,
+              tx_hash: txHash,
+            }
+          : item,
+      ),
+    );
+  }
+
+  function showError(
+    title: string,
+    error: unknown,
+    fallback = 'Something went wrong. Please try again.',
+  ) {
+    setSendSuccess(null);
+    setActionSuccess(null);
+    setReceiptMessage('');
+    setErrorDialog({ title, message: formatUserError(error, fallback) });
+  }
+
+  function clearSendSuccess() {
+    setSendSuccess(null);
+    setReceiptMessage('');
+  }
+
+  function clearActionSuccess() {
+    setActionSuccess(null);
+    setReceiptMessage('');
+  }
+
+  function clearSendHoldTimers() {
+    if (sendHoldFrame.current !== null) {
+      cancelAnimationFrame(sendHoldFrame.current);
+      sendHoldFrame.current = null;
+    }
+    if (sendHoldTimeout.current !== null) {
+      window.clearTimeout(sendHoldTimeout.current);
+      sendHoldTimeout.current = null;
+    }
+  }
+
+  function cancelSendHold() {
+    if (
+      sendHoldStartedAt.current === null &&
+      sendHoldFrame.current === null &&
+      sendHoldTimeout.current === null
+    ) {
+      return;
+    }
+    clearSendHoldTimers();
+    sendHoldStartedAt.current = null;
+    setSendHoldActive(false);
+    setSendHoldProgress(0);
+  }
+
+  function resetWalletState() {
+    cancelSendHold();
+    for (const timer of activityPollTimers.current) window.clearTimeout(timer);
+    activityPollTimers.current = [];
+    setProfile(null);
+    setBalances([]);
+    setTotalUsd(0);
+    setHasUnpricedBalances(false);
+    setAccountExists(false);
+    setInbox([]);
+    setInboxSynced(false);
+    setInboxFilter('unclaimed');
+    setInboxPage(1);
+    setExpandedActivityId(null);
+    setActivity([]);
+    setActivitySynced(false);
+    setSendSuccess(null);
+    setActionSuccess(null);
+    setReceiptMessage('');
+    setErrorDialog(null);
+    setFeePolicy(null);
+    setClaimAllOpen(false);
+    setClaimingId(null);
+    setRefundingId(null);
+    setPortfolioDirection('all');
+    setPortfolioToken('all');
+    setPortfolioDatePreset('all');
+    setPortfolioFromDate('');
+    setPortfolioToDate('');
+    setPortfolioPage(1);
+    setStatementMenuOpen(false);
+    setStatementPassword('');
+    setPrefillNotice('');
+    setProfileLoaded(false);
+    setProfileLoading(false);
+    setWalletError('');
+    setWalletAddressOverride(null);
+    setCreatingWallet(false);
+    setFallbackIdentityToken(null);
+    setMessage('');
+    setSendState('');
+    setIdentityMenuOpen(false);
+    setSendIdentityType('email');
+    setLastSendIdentityType('email');
+    setSendIdentityValue('');
+    setSendIdentityTouched(false);
+    setBeneficiaries([]);
+    setSelectedBeneficiaryId(null);
+    setBeneficiaryMenuOpen(false);
+    setExpandedBeneficiaryId(null);
+    setSaveBeneficiary(false);
+    setShowBeneficiarySave(false);
+    setBeneficiaryName('');
+    setBeneficiaryHelpOpen(false);
+    setSendAmountTouched(false);
+    setSendExpiryTouched(false);
+    setSendAdvancedOpen(false);
+    setRecipientPreview(null);
+    setRecipientPreviewLoading(false);
+    setSentCredentials({});
+    setLinkedIdentityHashes(new Map());
+    autoAttemptedUser.current = null;
+    cacheHydratedFor.current = null;
+    trustlinesAttemptedFor.current = null;
+    trustlineSync.current = null;
+  }
+
+  useEffect(() => {
+    if (!ready || !authenticated) return;
+    if (sending || claimingId !== null || refundingId !== null || creatingWallet) return;
+    let lastActivity = Date.now();
+    let timeoutId: number | null = null;
+    let cancelled = false;
+
+    function lockIfIdle() {
+      if (cancelled) return;
+      if (Date.now() - lastActivity < IDLE_LOCK_MS) {
+        scheduleLock();
+        return;
+      }
+      setIdleLocked(true);
+      void logout();
+    }
+
+    function scheduleLock() {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      const remaining = Math.max(0, IDLE_LOCK_MS - (Date.now() - lastActivity));
+      timeoutId = window.setTimeout(lockIfIdle, remaining);
+    }
+
+    function markActive() {
+      if (cancelled) return;
+      const now = Date.now();
+      if (now - lastActivity < 1000) return;
+      lastActivity = now;
+      scheduleLock();
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') lockIfIdle();
+    }
+
+    const activityEvents = [
+      'pointerdown',
+      'pointermove',
+      'keydown',
+      'wheel',
+      'scroll',
+      'touchstart',
+      'focusin',
+    ];
+    for (const eventName of activityEvents) {
+      window.addEventListener(eventName, markActive, { passive: true, capture: true });
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    scheduleLock();
+
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      for (const eventName of activityEvents) {
+        window.removeEventListener(eventName, markActive, { capture: true });
+      }
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [ready, authenticated, logout, sending, claimingId, refundingId, creatingWallet]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || !address || !accountExists || !identityToken) {
+      return;
+    }
+    if (trustlinesAttemptedFor.current === address) return;
+    let active = true;
+    void prepareAutoTrustlines(address)
+      .then(async (added) => {
+        if (!active) return;
+        trustlinesAttemptedFor.current = address;
+        if (!added) return;
+        try {
+          await refreshWallet(identityToken);
+        } catch {
+          // Balances catch up on the next refresh.
+        }
+      })
+      .catch(() => {
+        if (active) trustlinesAttemptedFor.current = address;
+      });
+    return () => {
+      active = false;
+    };
+  }, [ready, authenticated, address, accountExists, identityToken]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('handlepay-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!sendSuccess) return;
+    setReceiptMessage('');
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') clearSendSuccess();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // clearSendSuccess only clears the current dialog state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sendSuccess]);
+
+  useEffect(() => {
+    if (!actionSuccess) return;
+    setReceiptMessage('');
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') clearActionSuccess();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // clearActionSuccess only clears the current dialog state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [actionSuccess]);
+
+  useEffect(() => {
+    if (!errorDialog) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setErrorDialog(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [errorDialog]);
+
+  useEffect(() => {
+    const value = sendIdentityValue.trim();
+    if (
+      !identityToken ||
+      !value ||
+      sendIdentityType === 'wallet' ||
+      validateIdentityValue(sendIdentityType, value)
+    ) {
+      setRecipientPreview(null);
+      setRecipientPreviewLoading(false);
+      return;
+    }
+    let active = true;
+    setRecipientPreview(null);
+    setRecipientPreviewLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const preview = await getRecipientPreview(
+          identityToken,
+          sendIdentityType,
+          sendIdentityType === 'discord_oauth'
+            ? value
+            : normalizeIdentityValue(sendIdentityType, value),
+        );
+        if (active) setRecipientPreview(preview);
+      } catch {
+        if (active) {
+          setRecipientPreview({
+            verifiable: false,
+            found: false,
+            provider: sendIdentityType,
+            displayName: null,
+            username: null,
+            avatarUrl: null,
+            bio: null,
+            profileUrl: null,
+            note: 'Recipient details could not be loaded right now. Double-check the identity before sending.',
+            resolution: null,
+            resolvedIdentity: null,
+            resolutionMatches: null,
+          });
+        }
+      } finally {
+        if (active) setRecipientPreviewLoading(false);
+      }
+    }, 450);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [identityToken, sendIdentityType, sendIdentityValue, address]);
+
+  function findSendBalanceByAssetCode(code: string | null) {
+    if (!code) return null;
+    const normalized = (value: string) => {
+      const upper = value.trim().toUpperCase();
+      if (upper === 'USDT0') return 'USDT';
+      if (upper === 'NATIVE') return 'XLM';
+      return upper;
+    };
+    const target = normalized(code);
+    return (
+      sendableBalances.find((balance) => normalized(balance.code) === target) ??
+      sendableBalances.find((balance) => balance.isNative && target === 'XLM') ??
+      null
+    );
+  }
+
+  function applyPaymentLinkPrefill(parsed: ParsedPaymentLink) {
+    const notices = [...parsed.issues];
+    if (parsed.identityType) {
+      setSendIdentityType(parsed.identityType);
+      setSendIdentityValue(parsed.identityValue);
+      setSendIdentityTouched(true);
+      setSelectedBeneficiaryId(null);
+      setIdentityMenuOpen(false);
+      setBeneficiaryMenuOpen(false);
+    } else {
+      setSendIdentityValue('');
+      setSendIdentityTouched(true);
+    }
+    setSendAmount(parsed.amount ?? '');
+    setSendAmountTouched(parsed.amount !== null);
+    if (parsed.asset) {
+      const match = findSendBalanceByAssetCode(parsed.asset);
+      if (match) {
+        setSendAssetKey(match.asset);
+      } else {
+        notices.push(
+          `Token ${parsed.asset} is not available in your wallet. Choose a token you hold before sending.`,
+        );
+      }
+    }
+    setRecipientPreview(null);
+    setSendState('');
+    setSendAdvancedOpen(false);
+    setAssetMenuOpen(false);
+    setMessage('');
+    setStatementMenuOpen(false);
+    setSection('send');
+    setPrefillNotice(
+      notices.length
+        ? notices.join(' ')
+        : 'Payment details loaded from the QR code. Review them before sending.',
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  useEffect(() => {
+    if (
+      !pendingPaymentLink ||
+      !ready ||
+      !authenticated ||
+      !profileLoaded ||
+      !address
+    ) {
+      return;
+    }
+    if (appliedPaymentLink.current) return;
+    appliedPaymentLink.current = true;
+    const parsed = pendingPaymentLink;
+    setPendingPaymentLink(null);
+    applyPaymentLinkPrefill(parsed);
+    // sendableBalances is read so a QR token can match balances loaded with the profile.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPaymentLink, ready, authenticated, profileLoaded, address, sendableBalances]);
+
+  useEffect(() => {
+    if (!claimAllOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && claimingId === null) setClaimAllOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [claimAllOpen, claimingId]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || hookIdentityToken) return;
+    let active = true;
+    let attempts = 0;
+    let retryTimer: number | null = null;
+    const requestToken = async () => {
+      attempts += 1;
+      try {
+        const token = await getIdentityToken();
+        if (!active) return;
+        if (token) {
+          setFallbackIdentityToken(token);
+          return;
+        }
+      } catch {
+        // Fall through to retry and then surface the missing token below.
+      }
+      if (!active) return;
+      if (attempts < 5) {
+        retryTimer = window.setTimeout(() => void requestToken(), 1000);
+        return;
+      }
+      setErrorDialog({
+        title: 'Sign-in needs attention',
+        message:
+          'Privy is not returning an identity token. Enable "Return user data in an identity token" in the Privy dashboard, then sign out and sign back in.',
+      });
+    };
+    void requestToken();
+    return () => {
+      active = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
+    };
+  }, [ready, authenticated, hookIdentityToken]);
+
+  useEffect(() => {
+    if (!ready) return;
+    if (!authenticated) {
+      clearWalletCache();
+      resetWalletState();
+      return;
+    }
+    if (!identityToken) return;
+    let active = true;
+    setProfileLoading(true);
+    setProfileLoaded(false);
+    setMessage('');
+    void getWalletProfile(identityToken)
+      .then(async (nextProfile) => {
+        const [nextBalances, nextInbox, nextActivity, nextFees] = await Promise.all([
+          getWalletBalances(identityToken),
+          getWalletInbox(identityToken),
+          getWalletActivity(identityToken),
+          getFeePolicy(identityToken).catch(() => null),
+        ]);
+        if (!active) return;
+        setProfile(nextProfile);
+        applyBalances(nextBalances);
+        applyInbox(nextInbox.deposits, nextInbox.synced);
+        applyActivity(nextActivity.activity, nextActivity.synced);
+        if (nextFees) setFeePolicy(nextFees);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          showError('Could not load wallet', error, 'Wallet service is unavailable.');
+        }
+      })
+      .finally(() => {
+        if (!active) return;
+        setProfileLoading(false);
+        setProfileLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [ready, authenticated, identityToken]);
+
+  useEffect(() => {
+    if (!authenticated || !address) return;
+    if (cacheHydratedFor.current === address) return;
+    cacheHydratedFor.current = address;
+    const cached = readWalletCache(address, config.stellarNetwork);
+    if (!cached) return;
+    if (!balances.length && !inbox.length && !activity.length) {
+      if (cached.balances) applyBalances(cached.balances);
+      if (cached.inbox) {
+        setInbox(cached.inbox.deposits);
+        setInboxSynced(cached.inbox.synced);
+      }
+      if (cached.activity.length) setActivity(cached.activity);
+      setActivitySynced(cached.activitySynced);
+      if (cached.feePolicy) setFeePolicy(cached.feePolicy);
+      if (Object.keys(cached.sentCredentials).length) {
+        setSentCredentials(cached.sentCredentials);
+      }
+    }
+    if (cached.lastIdentityType) {
+      setLastSendIdentityType(cached.lastIdentityType);
+      setSendIdentityType(cached.lastIdentityType);
+    }
+    if (cached.beneficiaries.length) setBeneficiaries(cached.beneficiaries);
+  }, [authenticated, address]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || !address) return;
+    if (
+      !balances.length &&
+      !inbox.length &&
+      !activity.length &&
+      !feePolicy &&
+      !beneficiaries.length &&
+      lastSendIdentityType === 'email'
+    ) {
+      return;
+    }
+    writeWalletCache({
+      address,
+      network: config.stellarNetwork,
+      updatedAt: Date.now(),
+      balances: {
+        address,
+        accountExists,
+        balances,
+        totalUsd,
+        hasUnpricedBalances,
+      },
+      inbox: { synced: inboxSynced, deposits: inbox },
+      activity,
+      activitySynced,
+      feePolicy,
+      sentCredentials,
+      lastIdentityType: lastSendIdentityType,
+      beneficiaries,
+    });
+  }, [
+    ready,
+    authenticated,
+    address,
+    balances,
+    totalUsd,
+    hasUnpricedBalances,
+    accountExists,
+    inbox,
+    inboxSynced,
+    activity,
+    activitySynced,
+    feePolicy,
+    sentCredentials,
+    lastSendIdentityType,
+    beneficiaries,
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    const entries = linkedIdentities.slice();
+    void Promise.all(
+      entries.map(async (identity) => {
+        try {
+          const hash = await identityHashHex(
+            identity.type as IdentityTypeName,
+            identity.value,
+          );
+          return [hash, { type: identity.type, value: identity.value }] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (!active) return;
+      const map = new Map<string, StoredCredential>();
+      for (const result of results) {
+        if (result) map.set(result[0], result[1]);
+      }
+      setLinkedIdentityHashes(map);
+    });
+    return () => {
+      active = false;
+    };
+    // linkedIdentitySignature captures the normalized linked identity set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedIdentitySignature]);
+
+  async function refreshUserSafely() {
+    try {
+      await refreshUser();
+    } catch {
+      // The refreshed Privy user is best-effort; backend reconciliation still runs.
+    }
+  }
+
+  async function ensureFeePolicy(token: string): Promise<FeePolicy | null> {
+    if (feePolicy) return feePolicy;
+    try {
+      const next = await getFeePolicy(token);
+      setFeePolicy(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }
+
+  async function provisionStellarWallet() {
+    if (creatingWallet) return;
+    setCreatingWallet(true);
+    setWalletError('');
+    setMessage('');
+    let createdAddress = '';
+    try {
+      const { wallet } = await createWallet({ chainType: 'stellar' });
+      createdAddress = wallet.address;
+      setWalletAddressOverride(wallet.address);
+      setProfile((current) =>
+        current ? { ...current, stellarAddress: wallet.address } : current,
+      );
+    } catch (error) {
+      setWalletError(
+        error instanceof Error ? error.message : 'Could not create your Stellar wallet.',
+      );
+      setCreatingWallet(false);
+      return;
+    }
+
+    try {
+      await refreshUserSafely();
+      if (config.stellarNetwork === 'testnet') {
+        await ensureAccountForTransaction(createdAddress).catch(() => false);
+      }
+      const token = identityToken;
+      if (!token) return;
+      try {
+        await registerWallet(token, createdAddress);
+      } catch {
+        // /api/me also reconciles the linked Privy wallet on the next load.
+      }
+      const [nextProfile, nextBalances, nextInbox, nextActivity, nextFees] =
+        await Promise.all([
+          getWalletProfile(token).catch(() => null),
+          getWalletBalances(token),
+          getWalletInbox(token),
+          getWalletActivity(token).catch(() => null),
+          getFeePolicy(token).catch(() => null),
+        ]);
+      if (nextProfile) setProfile(nextProfile);
+      applyBalances(nextBalances);
+      applyInbox(nextInbox.deposits, nextInbox.synced);
+      if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
+      if (nextFees) setFeePolicy(nextFees);
+    } catch (error) {
+      showError(
+        'Wallet created, but refresh failed',
+        error,
+        'Your wallet was created, but account details could not be refreshed.',
+      );
+    } finally {
+      setCreatingWallet(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!ready || !authenticated || !user?.id || !identityToken) return;
+    if (!profileLoaded || profileLoading || address || creatingWallet || walletError) {
+      return;
+    }
+    if (autoAttemptedUser.current === user.id) return;
+    autoAttemptedUser.current = user.id;
+    void provisionStellarWallet();
+  }, [
+    ready,
+    authenticated,
+    user?.id,
+    identityToken,
+    profileLoaded,
+    profileLoading,
+    address,
+    creatingWallet,
+    walletError,
+  ]);
+
+  useEffect(() => {
+    if (!assetMenuOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        assetMenuRef.current &&
+        event.target instanceof Node &&
+        !assetMenuRef.current.contains(event.target)
+      ) {
+        setAssetMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAssetMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [assetMenuOpen]);
+
+  useEffect(() => {
+    if (!identityMenuOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        identityMenuRef.current &&
+        event.target instanceof Node &&
+        !identityMenuRef.current.contains(event.target)
+      ) {
+        setIdentityMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIdentityMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [identityMenuOpen]);
+
+  useEffect(() => {
+    if (!beneficiaryMenuOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        beneficiaryMenuRef.current &&
+        event.target instanceof Node &&
+        !beneficiaryMenuRef.current.contains(event.target)
+      ) {
+        setBeneficiaryMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBeneficiaryMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [beneficiaryMenuOpen]);
+
+  useEffect(() => {
+    if (!beneficiaryHelpOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        beneficiaryHelpRef.current &&
+        event.target instanceof Node &&
+        !beneficiaryHelpRef.current.contains(event.target)
+      ) {
+        setBeneficiaryHelpOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBeneficiaryHelpOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [beneficiaryHelpOpen]);
+
+  useEffect(() => {
+    setAssetMenuOpen(false);
+    setIdentityMenuOpen(false);
+    setBeneficiaryMenuOpen(false);
+    setBeneficiaryHelpOpen(false);
+    cancelSendHold();
+  }, [section]);
+
+  useEffect(() => {
+    setPortfolioPage(1);
+  }, [
+    portfolioDirection,
+    portfolioToken,
+    portfolioDatePreset,
+    portfolioFromDate,
+    portfolioToDate,
+  ]);
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      clearSendHoldTimers();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (sendHoldActive || sending) return;
+    const trimmed = sendIdentityValue.trim();
+    const completed =
+      sendIdentityTouched &&
+      trimmed !== '' &&
+      validateIdentityValue(sendIdentityType, trimmed) === null &&
+      !(sendIdentityType === 'wallet' && trimmed === address);
+    setShowBeneficiarySave(completed);
+  }, [
+    sendIdentityTouched,
+    sendIdentityType,
+    sendIdentityValue,
+    address,
+    sendHoldActive,
+    sending,
+  ]);
+
+  async function copyText(value: string, key: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(key);
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(
+        () => setCopied((current) => (current === key ? '' : current)),
+        1600,
+      );
+    } catch {
+      showError(
+        'Could not copy',
+        'Could not copy to the clipboard. Select the text manually instead.',
+      );
+    }
+  }
+
+  function claimNeedsAutoTrustline(tokenAddress: string) {
+    return config.autoTrustAssets.some((asset) => {
+      try {
+        return assetContractId(asset) === tokenAddress;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  function prepareAutoTrustlines(wallet: string): Promise<boolean> {
+    const assets = config.autoTrustAssets;
+    if (!assets.length) return Promise.resolve(false);
+    const inFlight = trustlineSync.current;
+    if (inFlight && inFlight.address === wallet) return inFlight.promise;
+    const promise = (async () => {
+      const missing = await getMissingTrustlines(wallet, assets);
+      if (!missing.length) return false;
+      const preparedTxXdr = await buildChangeTrustTransactionXdr({
+        publicKey: wallet,
+        assets: missing,
+      });
+      const transaction = TransactionBuilder.fromXDR(
+        preparedTxXdr,
+        networkPassphrase(),
+      ) as Transaction;
+      await authorizeTransaction(transaction, wallet);
+      await submitClassicTransaction(transaction.toXDR(), 'trustline');
+      return true;
+    })();
+    trustlineSync.current = { address: wallet, promise };
+    void promise
+      .catch(() => undefined)
+      .finally(() => {
+        if (trustlineSync.current?.promise === promise) {
+          trustlineSync.current = null;
+        }
+      });
+    return promise;
+  }
+
+  async function authorizeTransaction(transaction: Transaction, wallet: string) {
+    const signatureResult = await signRawHash({
+      address: wallet,
+      chainType: 'stellar',
+      hash: `0x${Buffer.from(transaction.hash()).toString('hex')}`,
+    });
+    const publicKeyBytes = StrKey.decodeEd25519PublicKey(wallet);
+    const decoratedSignature = new xdr.DecoratedSignature({
+      hint: Buffer.from(publicKeyBytes.subarray(28)),
+      signature: Buffer.from(signatureResult.signature.slice(2), 'hex'),
+    });
+    transaction.addDecoratedSignature(decoratedSignature);
+  }
+
+  function scheduleActivityRefresh(token: string) {
+    for (const timer of activityPollTimers.current) window.clearTimeout(timer);
+    activityPollTimers.current = [4000, 9000, 16000].map((delay) =>
+      window.setTimeout(() => {
+        void refreshWallet(token).catch(() => {
+          // The next manual refresh will reconcile delayed indexer updates.
+        });
+      }, delay),
+    );
+  }
+
+  async function refreshWallet(token: string) {
+    const [nextBalances, nextInbox, nextActivity, nextFees] = await Promise.all([
+      getWalletBalances(token),
+      getWalletInbox(token),
+      getWalletActivity(token),
+      getFeePolicy(token).catch(() => null),
+    ]);
+    applyBalances(nextBalances);
+    applyInbox(nextInbox.deposits, nextInbox.synced);
+    applyActivity(nextActivity.activity, nextActivity.synced);
+    if (nextFees) setFeePolicy(nextFees);
+  }
+
+  async function syncAccountState(tokenOverride?: string | null) {
+    const token = tokenOverride ?? identityToken;
+    if (!token) return;
+    const [nextProfile, nextBalances, nextInbox, nextActivity, nextFees] =
+      await Promise.all([
+        getWalletProfile(token).catch(() => null),
+        getWalletBalances(token).catch(() => null),
+        getWalletInbox(token).catch(() => null),
+        getWalletActivity(token).catch(() => null),
+        getFeePolicy(token).catch(() => null),
+      ]);
+    if (nextProfile) setProfile(nextProfile);
+    if (nextBalances) applyBalances(nextBalances);
+    if (nextInbox) applyInbox(nextInbox.deposits, nextInbox.synced);
+    if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
+    if (nextFees) setFeePolicy(nextFees);
+  }
+
+  async function unlinkIdentity(entry: PrivyIdentityEntry) {
+    const account = entry.account;
+    if (!account || typeof account.type !== 'string') return;
+    const key = `${entry.type}:${entry.value}`;
+    if (unlinkingKey) return;
+    setUnlinkingKey(key);
+    setMessage('');
+    try {
+      if (entry.type === 'email' && typeof account.address === 'string') {
+        await unlinkEmail({ address: account.address });
+      } else if (entry.type === 'phone' && typeof account.phoneNumber === 'string') {
+        await unlinkPhone({ phoneNumber: account.phoneNumber });
+      } else if (entry.type === 'farcaster' && typeof account.fid === 'number') {
+        await unlinkFarcaster({ fid: account.fid });
+      } else if (
+        entry.type === 'telegram' &&
+        typeof account.telegram_user_id === 'string'
+      ) {
+        await unlinkTelegram({ telegramUserId: account.telegram_user_id });
+      } else {
+        const provider = UNLINK_OAUTH_PROVIDERS[entry.type];
+        if (!provider || typeof account.subject !== 'string') {
+          throw new Error('This account cannot be unlinked from this screen.');
+        }
+        await unlinkOAuth({ provider, subject: account.subject });
+      }
+      await refreshUserSafely();
+      const freshToken =
+        (await getIdentityToken().catch(() => null)) ?? identityToken;
+      await syncAccountState(freshToken);
+      setMessage(`${displayIdentity(entry.type)} account unlinked.`);
+    } catch (error) {
+      showError('Could not unlink account', error, 'Could not unlink this account.');
+    } finally {
+      setUnlinkingKey(null);
+    }
+  }
+
+  async function claimDeposit(deposit: InboxDeposit) {
+    if (!identityToken || !address) {
+      showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    setClaimingId(deposit.deposit_id);
+    setActionSuccess(null);
+    try {
+      await ensureAccountForTransaction(address);
+      let trustlineError: unknown = null;
+      try {
+        await prepareAutoTrustlines(address);
+      } catch (error) {
+        trustlineError = error;
+      }
+      if (trustlineError && claimNeedsAutoTrustline(deposit.token_address)) {
+        throw trustlineError;
+      }
+      const prepared = await prepareClaim(identityToken, deposit.deposit_id);
+      const args = buildClaimArgs({
+        id: BigInt(deposit.deposit_id),
+        owner: prepared.owner,
+        proofPayloadBase64: prepared.proofPayload ?? undefined,
+      });
+      const { preparedTxXdr } = await simulateContractCall({
+        publicKey: address,
+        contractId: prepared.deposit.vault_address || deposit.vault_address,
+        method: 'claim',
+        args,
+      });
+      const transaction = TransactionBuilder.fromXDR(
+        preparedTxXdr,
+        networkPassphrase(),
+      ) as Transaction;
+      await authorizeTransaction(transaction, address);
+      const result = await sendSignedTransaction(transaction.toXDR());
+      const received = formatUnits(
+        deposit.net_amount || deposit.amount,
+        deposit.token_decimals,
+      );
+      applyOptimisticClaim([deposit], result.txHash);
+      setActionSuccess({
+        count: 1,
+        txHash: result.txHash,
+        groups: [
+          {
+            symbol: assetSymbol(deposit),
+            amount: received,
+            fee: null,
+          },
+        ],
+      });
+      try {
+        await refreshWallet(identityToken);
+      } catch {
+        // The optimistic claim activity remains visible until the indexer catches up.
+      }
+      scheduleActivityRefresh(identityToken);
+    } catch (error) {
+      showError('Payment could not be claimed', error, 'Payment could not be claimed.');
+    } finally {
+      setClaimingId(null);
+    }
+  }
+
+  async function refundDeposit(item: WalletActivity) {
+    if (!identityToken || !address) {
+      showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    if (refundingId !== null) return;
+    if (
+      item.kind === 'transfer' ||
+      item.kind === 'claim' ||
+      !/^\d+$/.test(item.deposit_id)
+    ) {
+      showError(
+        'Refund unavailable',
+        'Wait for this payment to finish indexing, then try again.',
+      );
+      return;
+    }
+    setRefundingId(item.deposit_id);
+    setActionSuccess(null);
+    try {
+      const prepared = await prepareRefund(identityToken, item.deposit_id);
+      if (prepared.recipient !== address) {
+        throw new Error(
+          'Only the sender or designated refunder can refund this payment.',
+        );
+      }
+      if (prepared.deposit.consumed) {
+        throw new Error(
+          'This payment has already been claimed or refunded. Refresh to see its latest status.',
+        );
+      }
+      await ensureAccountForTransaction(address);
+      let trustlineError: unknown = null;
+      try {
+        await prepareAutoTrustlines(address);
+      } catch (error) {
+        trustlineError = error;
+      }
+      if (
+        trustlineError &&
+        claimNeedsAutoTrustline(prepared.deposit.token_address)
+      ) {
+        throw trustlineError;
+      }
+      const { preparedTxXdr } = await simulateContractCall({
+        publicKey: address,
+        contractId: prepared.deposit.vault_address || item.vault_address,
+        method: 'refund',
+        args: buildRefundArgs(BigInt(item.deposit_id)),
+      });
+      const transaction = TransactionBuilder.fromXDR(
+        preparedTxXdr,
+        networkPassphrase(),
+      ) as Transaction;
+      await authorizeTransaction(transaction, address);
+      const result = await sendSignedTransaction(transaction.toXDR());
+      const decimals = prepared.deposit.token_decimals ?? item.token_decimals ?? 7;
+      const symbol = assetSymbol({
+        token_symbol: prepared.deposit.token_symbol ?? item.token_symbol,
+        token_address: prepared.deposit.token_address || item.token_address,
+      });
+      const refunded = formatUnits(prepared.deposit.net_amount, decimals);
+      const fee =
+        prepared.deposit.fee_amount && prepared.deposit.fee_amount !== '0'
+          ? formatUnits(prepared.deposit.fee_amount, decimals)
+          : null;
+      applyOptimisticRefund(item.deposit_id, result.txHash);
+      setActionSuccess({
+        mode: 'refund',
+        count: 1,
+        txHash: result.txHash,
+        groups: [{ symbol, amount: refunded, fee }],
+      });
+      try {
+        await refreshWallet(identityToken);
+      } catch {
+        // The optimistic refund remains visible until the indexer catches up.
+      }
+      scheduleActivityRefresh(identityToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (/RefundNotDue|Error\(Contract,\s*#7\)/i.test(message)) {
+        showError(
+          'Refund not available yet',
+          'The refund window has not ended yet. Try again after the deadline.',
+        );
+      } else if (/DepositConsumed|Error\(Contract,\s*#6\)/i.test(message)) {
+        showError(
+          'Payment already settled',
+          'This payment has already been claimed or refunded. Refresh to see its latest status.',
+        );
+      } else {
+        showError(
+          'Payment could not be refunded',
+          error,
+          'Payment could not be refunded.',
+        );
+      }
+    } finally {
+      setRefundingId(null);
+    }
+  }
+
+  async function openClaimAll() {
+    if (!identityToken || !address) {
+      showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    if (!config.batchId) {
+      showError(
+        'Claim all unavailable',
+        'Claim all is not available on this network yet. Individual claims are still free.',
+      );
+      return;
+    }
+    const targets = inbox.filter(
+      (deposit) => !deposit.consumed && deposit.claimable,
+    );
+    if (targets.length < 2) {
+      showError('Nothing to claim all', 'There are no multiple payments to claim right now.');
+      return;
+    }
+    const activeFees = await ensureFeePolicy(identityToken);
+    if (!activeFees?.feeRecipient) {
+      showError(
+        'Claim all unavailable',
+        'Claim all is unavailable because the fee quote could not be loaded. Individual claims are still free.',
+      );
+      return;
+    }
+    setClaimAllOpen(true);
+  }
+
+  async function claimAllDeposits() {
+    if (!identityToken || !address) {
+      setClaimAllOpen(false);
+      showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    if (!config.batchId) {
+      setClaimAllOpen(false);
+      showError(
+        'Claim all unavailable',
+        'Claim all is not available on this network yet. Individual claims are still free.',
+      );
+      return;
+    }
+    const targets = inbox.filter(
+      (deposit) => !deposit.consumed && deposit.claimable,
+    );
+    if (targets.length < 2) {
+      setClaimAllOpen(false);
+      showError('Nothing to claim all', 'There are no multiple payments to claim right now.');
+      return;
+    }
+    const activeFees = feePolicy ?? (await ensureFeePolicy(identityToken));
+    if (!activeFees?.feeRecipient) {
+      setClaimAllOpen(false);
+      showError(
+        'Claim all unavailable',
+        'Claim all is unavailable because the fee quote could not be loaded. Individual claims are still free.',
+      );
+      return;
+    }
+    const groups = groupClaimFees(targets, activeFees.bulkClaimFeeBps);
+    setClaimingId('all');
+    setClaimAllOpen(false);
+    setActionSuccess(null);
+    try {
+      await ensureAccountForTransaction(address);
+      let trustlineError: unknown = null;
+      try {
+        await prepareAutoTrustlines(address);
+      } catch (error) {
+        trustlineError = error;
+      }
+      if (
+        trustlineError &&
+        targets.some((target) => claimNeedsAutoTrustline(target.token_address))
+      ) {
+        throw trustlineError;
+      }
+      const preparedList = await Promise.all(
+        targets.map((deposit) => prepareClaim(identityToken, deposit.deposit_id)),
+      );
+      const seenProofIdentities = new Set<string>();
+      const claims = preparedList.map((prepared, index) => {
+        const target = targets[index];
+        if (prepared.owner !== address) {
+          throw new Error('Your wallet changed. Refresh and try again.');
+        }
+        const identityKey =
+          target.identity_hash || prepared.deposit.identity_hash;
+        let proofPayload = prepared.proofPayload ?? undefined;
+        if (proofPayload) {
+          if (seenProofIdentities.has(identityKey)) {
+            proofPayload = undefined;
+          } else {
+            seenProofIdentities.add(identityKey);
+          }
+        }
+        return {
+          vault: prepared.deposit.vault_address || target.vault_address,
+          id: BigInt(target.deposit_id),
+          proofPayloadBase64: proofPayload,
+        };
+      });
+      const { preparedTxXdr } = await simulateContractCall({
+        publicKey: address,
+        contractId: config.batchId,
+        method: 'claim_all',
+        args: buildClaimAllArgs({ owner: address, claims }),
+      });
+      const transaction = TransactionBuilder.fromXDR(
+        preparedTxXdr,
+        networkPassphrase(),
+      ) as Transaction;
+      await authorizeTransaction(transaction, address);
+      const result = await sendSignedTransaction(transaction.toXDR());
+      applyOptimisticClaim(targets, result.txHash);
+      setActionSuccess({
+        count: targets.length,
+        txHash: result.txHash,
+        groups: groups.map((group) => ({
+          symbol: group.symbol,
+          amount: formatUnits(group.claimed.toString(), group.decimals),
+          fee:
+            group.fee > 0n
+              ? formatUnits(group.fee.toString(), group.decimals)
+              : null,
+        })),
+      });
+      try {
+        await refreshWallet(identityToken);
+      } catch {
+        // The optimistic claim activity remains visible until the indexer catches up.
+      }
+      scheduleActivityRefresh(identityToken);
+    } catch (error) {
+      showError('Claim all failed', error, 'Payments could not be claimed.');
+    } finally {
+      setClaimingId(null);
+    }
+  }
+
+  function applyBeneficiaryIdentity(
+    beneficiaryId: string,
+    identity: BeneficiaryIdentity,
+  ) {
+    setSelectedBeneficiaryId(beneficiaryId);
+    setSendIdentityType(identity.type);
+    setSendIdentityValue(displayIdentityValue(identity.type, identity.value));
+    setSendIdentityTouched(true);
+    setSendState('');
+    setIdentityMenuOpen(false);
+    setAssetMenuOpen(false);
+    setBeneficiaryMenuOpen(false);
+    setExpandedBeneficiaryId(null);
+  }
+
+  function removeBeneficiary(id: string) {
+    setBeneficiaries((current) => current.filter((item) => item.id !== id));
+    setSelectedBeneficiaryId((current) => (current === id ? null : current));
+    setExpandedBeneficiaryId((current) => (current === id ? null : current));
+  }
+
+  function startSendHold() {
+    if (sending || sendHoldStartedAt.current !== null) return;
+    setSendIdentityTouched(true);
+    setSendAmountTouched(true);
+    const trimmedIdentity = sendIdentityValue.trim();
+    const identityError =
+      validateIdentityValue(sendIdentityType, trimmedIdentity) ??
+      (sendIdentityType === 'wallet' && trimmedIdentity === address
+        ? 'Choose a different recipient wallet address.'
+        : null);
+    const amountError = sendAmountError(
+      sendAmount,
+      selectedSendBalance,
+      sendIdentityType === 'wallet',
+      feePolicy?.transferFeeBps ?? 0,
+      feePolicy !== null,
+    );
+    if (!address || identityError || amountError) return;
+    if (
+      sendIdentityType === 'discord_oauth' &&
+      recipientPreview?.resolution === 'ambiguous'
+    ) {
+      return;
+    }
+    if (
+      sendIdentityType !== 'wallet' &&
+      refundWindowSecondsFor(sendExpiryPreset, sendCustomExpiryDays) === null
+    ) {
+      setSendExpiryTouched(true);
+      setSendAdvancedOpen(true);
+      return;
+    }
+    const duration = SEND_HOLD_MS;
+    const startedAt = performance.now();
+    sendHoldStartedAt.current = startedAt;
+    setSendHoldActive(true);
+    setSendHoldProgress(0);
+    const complete = () => {
+      if (sendHoldStartedAt.current === null) return;
+      clearSendHoldTimers();
+      sendHoldStartedAt.current = null;
+      setSendHoldActive(false);
+      setSendHoldProgress(0);
+      void submitIdentityPayment();
+    };
+    let lastShownProgress = 0;
+    const tick = (now: number) => {
+      if (sendHoldStartedAt.current === null) return;
+      const progress = Math.min(1, (now - startedAt) / duration);
+      if (progress >= 1 || progress - lastShownProgress >= 0.05) {
+        lastShownProgress = progress;
+        setSendHoldProgress(progress);
+      }
+      if (progress >= 1) {
+        complete();
+        return;
+      }
+      sendHoldFrame.current = requestAnimationFrame(tick);
+    };
+    sendHoldFrame.current = requestAnimationFrame(tick);
+    sendHoldTimeout.current = window.setTimeout(complete, duration);
+  }
+
+  async function submitIdentityPayment() {
+    setSendIdentityTouched(true);
+    setSendAmountTouched(true);
+    if (!identityToken || !address) {
+      showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    const trimmedIdentity = sendIdentityValue.trim();
+    const isWalletTransfer = sendIdentityType === 'wallet';
+    const validationError = validateIdentityValue(
+      sendIdentityType,
+      trimmedIdentity,
+    );
+    if (validationError) {
+      setSendState('');
+      return;
+    }
+    let identityValue = isWalletTransfer
+      ? trimmedIdentity
+      : normalizeIdentityValue(sendIdentityType, trimmedIdentity);
+    if (isWalletTransfer && identityValue === address) {
+      setSendState('');
+      return;
+    }
+    if (!selectedSendBalance) {
+      setSendState('');
+      return;
+    }
+    if (!isWalletTransfer && (!config.verifierId || !vaultIdForType(sendIdentityType))) {
+      showError(
+        'Sending unavailable',
+        'Identity payments are not configured for this network yet.',
+      );
+      return;
+    }
+    if (
+      !selectedSendBalance.isNative &&
+      !selectedSendBalance.issuer
+    ) {
+      showError(
+        'Sending unavailable',
+        `Sending ${selectedSendBalance.code} is not configured for this network yet.`,
+      );
+      return;
+    }
+    let tokenContractId = '';
+    try {
+      tokenContractId = selectedSendBalance.isNative
+        ? config.xlmSacId
+        : selectedSendBalance.issuer
+          ? new Asset(selectedSendBalance.code, selectedSendBalance.issuer).contractId(
+              networkPassphrase(),
+            )
+          : '';
+    } catch {
+      tokenContractId = '';
+    }
+    if (!tokenContractId) {
+      showError(
+        'Sending unavailable',
+        `Sending ${selectedSendBalance.code} is not configured for this network yet.`,
+      );
+      return;
+    }
+    const amountError = sendAmountError(
+      sendAmount,
+      selectedSendBalance,
+      isWalletTransfer,
+      feePolicy?.transferFeeBps ?? 0,
+      feePolicy !== null,
+    );
+    if (amountError) {
+      setSendState('');
+      return;
+    }
+    let netStroops: bigint;
+    let availableStroops: bigint;
+    try {
+      netStroops = parsePositiveAmount(sendAmount);
+      availableStroops = parsePositiveAmount(selectedSendBalance.amount);
+    } catch (error) {
+      showError('Invalid amount', error, 'Enter a valid amount.');
+      return;
+    }
+    let refundWindowSeconds = 0n;
+    if (!isWalletTransfer) {
+      const parsedWindow = refundWindowSecondsFor(
+        sendExpiryPreset,
+        sendCustomExpiryDays,
+      );
+      if (parsedWindow === null) {
+        setSendExpiryTouched(true);
+        setSendAdvancedOpen(true);
+        return;
+      }
+      refundWindowSeconds = parsedWindow;
+    }
+    const selectedBeneficiary = selectedBeneficiaryId
+      ? beneficiaries.find((item) => item.id === selectedBeneficiaryId) ?? null
+      : null;
+    const finalizeSendExtras = () => {
+      setLastSendIdentityType(sendIdentityType);
+      if (saveBeneficiary) {
+        setBeneficiaries((current) =>
+          saveBeneficiaryIdentity(
+            current,
+            selectedBeneficiary?.name ?? beneficiaryName,
+            { type: sendIdentityType, value: identityValue },
+            selectedBeneficiary?.id ?? null,
+          ),
+        );
+      }
+      setSaveBeneficiary(false);
+      setBeneficiaryName('');
+      setSelectedBeneficiaryId(null);
+      setBeneficiaryMenuOpen(false);
+      setExpandedBeneficiaryId(null);
+      setBeneficiaryHelpOpen(false);
+    };
+    setSending(true);
+    setAssetMenuOpen(false);
+    setIdentityMenuOpen(false);
+    setBeneficiaryMenuOpen(false);
+    setBeneficiaryHelpOpen(false);
+    setSendState('Checking your Stellar wallet…');
+    try {
+      if (sendIdentityType === 'discord_oauth') {
+        setSendState('Resolving Discord handle…');
+        let preview: RecipientPreview;
+        try {
+          preview = await getRecipientPreview(
+            identityToken,
+            'discord_oauth',
+            trimmedIdentity,
+          );
+        } catch {
+          throw new Error(
+            'Could not verify this Discord handle right now. Check your connection and try again.',
+          );
+        }
+        if (preview.resolution === 'ambiguous') {
+          const matches = preview.resolutionMatches?.length
+            ? ` (${preview.resolutionMatches.join(', ')})`
+            : '';
+          throw new Error(
+            `Multiple linked Discord accounts match this username${matches}. Enter the full handle with its discriminator.`,
+          );
+        }
+        if (!preview.resolvedIdentity) {
+          throw new Error(
+            'Could not verify this Discord handle. Enter the full handle and try again.',
+          );
+        }
+        identityValue = preview.resolvedIdentity;
+      }
+      const activated = await ensureAccountForTransaction(address);
+      await prepareAutoTrustlines(address).catch(() => false);
+      const displayAmount = formatUnits(netStroops.toString(), 7);
+      setSendState(
+        activated
+          ? 'Wallet activated — preparing payment…'
+          : 'Preparing payment…',
+      );
+      if (isWalletTransfer) {
+        const asset = selectedSendBalance.isNative
+          ? Asset.native()
+          : new Asset(selectedSendBalance.code, selectedSendBalance.issuer ?? '');
+        const preparedTxXdr = await buildPaymentTransactionXdr({
+          publicKey: address,
+          destination: identityValue,
+          asset,
+          amount: displayAmount,
+        });
+        setSendState('Approve the payment in Privy…');
+        const transaction = TransactionBuilder.fromXDR(
+          preparedTxXdr,
+          networkPassphrase(),
+        ) as Transaction;
+        await authorizeTransaction(transaction, address);
+        setSendState('Submitting payment…');
+        const txHash = await submitClassicPayment(transaction.toXDR());
+        const optimistic: WalletActivity = {
+          deposit_id: `pending-${txHash}`,
+          identity_hash: '',
+          identity_type: 'wallet',
+          vault_address: '',
+          verifier_address: '',
+          funder_address: address,
+          refunder_address: null,
+          token_address: tokenContractId,
+          token_symbol: selectedSendBalance.code,
+          token_decimals: 7,
+          amount: netStroops.toString(),
+          fee_bps: 0,
+          fee_amount: '0',
+          net_amount: netStroops.toString(),
+          funded_at: Math.floor(Date.now() / 1000).toString(),
+          refund_window: '0',
+          consumed: true,
+          status: 'settled',
+          claimable: false,
+          direction: 'sent',
+          reference: txHash,
+          kind: 'transfer',
+          counterparty_address: identityValue,
+        };
+        setSentCredentials((current) => ({
+          ...current,
+          [txHash]: { type: 'wallet', value: identityValue },
+        }));
+        setActivity((current) =>
+          [optimistic, ...current.filter((item) => item.deposit_id !== optimistic.deposit_id)].sort(
+            (a, b) => Number(b.funded_at) - Number(a.funded_at),
+          ),
+        );
+        setSendSuccess({
+          amount: displayAmount,
+          fee: null,
+          total: displayAmount,
+          symbol: selectedSendBalance.code,
+          identityType: 'wallet',
+          identityValue,
+          txHash,
+        });
+        setSendState('');
+        setPrefillNotice('');
+        setSendIdentityValue('');
+        setSendAmount('');
+        setSendIdentityTouched(false);
+        setSendAmountTouched(false);
+        setSendExpiryTouched(false);
+        setSendAdvancedOpen(false);
+        setRecipientPreview(null);
+        setAssetMenuOpen(false);
+        setIdentityMenuOpen(false);
+        finalizeSendExtras();
+        try {
+          await refreshWallet(identityToken);
+        } catch {
+          // The optimistic entry stays visible until the indexer catches up.
+        }
+        scheduleActivityRefresh(identityToken);
+        return;
+      }
+      const activeFees = feePolicy ?? (await ensureFeePolicy(identityToken));
+      if (!activeFees) {
+        throw new Error('Fee quote is unavailable right now. Please try again.');
+      }
+      const grossStroops = grossForNetAmount(
+        netStroops,
+        activeFees.transferFeeBps,
+      );
+      if (grossStroops > availableStroops) {
+        throw new Error(
+          `Amount plus the ${formatFeeBps(activeFees.transferFeeBps)} fee exceeds your available ${selectedSendBalance.code} balance.`,
+        );
+      }
+      const feeStroops = grossStroops - netStroops;
+      const reference = randomReference();
+      const referenceHex = toHex(reference);
+      const vaultAddress = vaultIdForType(sendIdentityType);
+      if (!vaultAddress || !config.verifierId) {
+        throw new Error('Identity payments are not configured for this network yet.');
+      }
+      const args = buildFundArgs({
+        funder: address,
+        token: tokenContractId,
+        identityType: sendIdentityType,
+        identityValue,
+        verifier: config.verifierId,
+        amountStroops: grossStroops,
+        refundWindowSeconds,
+        reference,
+      });
+      const { preparedTxXdr } = await simulateContractCall({
+        publicKey: address,
+        contractId: vaultAddress,
+        method: 'fund',
+        args,
+      });
+      const transaction = TransactionBuilder.fromXDR(
+        preparedTxXdr,
+        networkPassphrase(),
+      ) as Transaction;
+      await authorizeTransaction(transaction, address);
+      const result = await sendSignedTransaction(transaction.toXDR());
+      const displayFee =
+        feeStroops > 0n ? formatUnits(feeStroops.toString(), 7) : null;
+      const totalDisplay = formatUnits(grossStroops.toString(), 7);
+      const optimistic: WalletActivity = {
+        deposit_id: `pending-${result.txHash}`,
+        identity_hash: '',
+        identity_type: sendIdentityType,
+        vault_address: vaultAddress,
+        verifier_address: config.verifierId,
+        funder_address: address,
+        refunder_address: null,
+        token_address: tokenContractId,
+        token_symbol: selectedSendBalance.code,
+        token_decimals: 7,
+        amount: grossStroops.toString(),
+        fee_bps: activeFees.transferFeeBps,
+        fee_amount: feeStroops.toString(),
+        net_amount: netStroops.toString(),
+        funded_at: Math.floor(Date.now() / 1000).toString(),
+        refund_window: refundWindowSeconds.toString(),
+        consumed: false,
+        status: 'funded',
+        claimable: false,
+        direction: 'sent',
+        reference: referenceHex,
+        kind: 'deposit',
+        counterparty_address: null,
+        tx_hash: result.txHash,
+      };
+      setSentCredentials((current) => ({
+        ...current,
+        [referenceHex]: { type: sendIdentityType, value: identityValue },
+      }));
+      setActivity((current) =>
+        [optimistic, ...current.filter((item) => item.deposit_id !== optimistic.deposit_id)].sort(
+          (a, b) => Number(b.funded_at) - Number(a.funded_at),
+        ),
+      );
+      setSendSuccess({
+        amount: displayAmount,
+        fee: displayFee,
+        total: totalDisplay,
+        symbol: selectedSendBalance.code,
+        identityType: sendIdentityType,
+        identityValue,
+        txHash: result.txHash,
+      });
+      setSendState('');
+      setPrefillNotice('');
+      setSendIdentityValue('');
+      setSendAmount('');
+      setSendIdentityTouched(false);
+      setSendAmountTouched(false);
+      setSendExpiryTouched(false);
+      setSendAdvancedOpen(false);
+      setRecipientPreview(null);
+      setAssetMenuOpen(false);
+      setIdentityMenuOpen(false);
+      finalizeSendExtras();
+      try {
+        await refreshWallet(identityToken);
+      } catch {
+        // The optimistic entry stays visible until the indexer catches up.
+      }
+      scheduleActivityRefresh(identityToken);
+    } catch (error) {
+      setSendState('');
+      showError('Payment could not be sent', error, 'Payment could not be sent.');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  if (!ready) {
+    return (
+      <StatusScreen
+        message="Opening HandlePay"
+        detail="Preparing your secure wallet session."
+      />
+    );
+  }
+
+  if (!authenticated) {
+    return (
+      <LoginScreen
+        login={() => {
+          setIdleLocked(false);
+          login();
+        }}
+        notice={
+          idleLocked
+            ? 'For your security, you were signed out after 10 minutes of inactivity. Sign in again to continue.'
+            : undefined
+        }
+      />
+    );
+  }
+
+  if (!address) {
+    if (walletError) {
+      return (
+        <main className="status-screen">
+          <div className="status-card">
+            <span className="status-icon"><Icon name="wallet" size={24} /></span>
+            <p className="overline">WALLET SETUP</p>
+            <h1>We couldn&apos;t finish setup</h1>
+            <p>{walletError}</p>
+            <button
+              className="btn btn-primary btn-block"
+              onClick={() => void provisionStellarWallet()}
+              disabled={creatingWallet}
+            >
+              {creatingWallet ? 'Trying again…' : 'Try again'}
+            </button>
+            <button className="btn btn-ghost btn-block" onClick={handleSignOut}>
+              Sign out
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return (
+      <StatusScreen
+        message={profileLoaded ? 'Creating your Stellar wallet…' : 'Loading your wallet…'}
+        detail={
+          profileLoaded
+            ? 'Your wallet is generated automatically and secured by Privy.'
+            : 'Connecting to your account.'
+        }
+      />
+    );
+  }
+
+  const rawName =
+    profileIdentity.name ??
+    user?.email?.address ??
+    user?.phone?.number ??
+    linkedIdentities[0]?.value
+      ? displayIdentityValue(linkedIdentities[0].type, linkedIdentities[0].value)
+      : 'Wallet';
+  const profileInitial =
+    profileIdentity.initials || initialsFromName(rawName) || 'H';
+  const unclaimedInbox = inbox.filter((deposit) => !deposit.consumed);
+  const pendingInboxCount = unclaimedInbox.length;
+  const inboxFiltered = inboxFilter === 'unclaimed' ? unclaimedInbox : inbox;
+  const inboxPageCount = Math.max(1, Math.ceil(inboxFiltered.length / INBOX_PAGE_SIZE));
+  const inboxCurrentPage = Math.min(inboxPage, inboxPageCount);
+  const inboxPageStart = (inboxCurrentPage - 1) * INBOX_PAGE_SIZE;
+  const visibleInbox = inboxFiltered.slice(
+    inboxPageStart,
+    inboxPageStart + INBOX_PAGE_SIZE,
+  );
+  const inboxRangeStart = inboxFiltered.length ? inboxPageStart + 1 : 0;
+  const inboxRangeEnd = inboxPageStart + visibleInbox.length;
+  const claimableDeposits = inbox.filter(
+    (deposit) => !deposit.consumed && deposit.claimable,
+  );
+  const refundableActivity = activity.filter((item) =>
+    activityIsRefundable(item, address),
+  );
+  const portfolioDirectionOptions: Array<
+    ['all' | 'sent' | 'received' | 'refundable', string]
+  > = [
+    ['all', 'All'],
+    ['received', 'Received'],
+    ['sent', 'Sent'],
+    [
+      'refundable',
+      refundableActivity.length
+        ? `Refundable (${refundableActivity.length})`
+        : 'Refundable',
+    ],
+  ];
+  const claimAllGroups = feePolicy
+    ? groupClaimFees(claimableDeposits, feePolicy.bulkClaimFeeBps)
+    : [];
+  const activityTokens = Array.from(
+    new Map(activity.map((item) => [item.token_address, assetSymbol(item)])).entries(),
+  ).map(([address, symbol]) => ({ address, symbol }));
+  const portfolioFiltered = activity.filter((item) => {
+    if (portfolioDirection === 'refundable') {
+      if (!activityIsRefundable(item, address)) return false;
+    } else if (
+      portfolioDirection !== 'all' &&
+      item.direction !== portfolioDirection
+    ) {
+      return false;
+    }
+    if (portfolioToken !== 'all' && item.token_address !== portfolioToken) {
+      return false;
+    }
+    const fundedMs = Number(item.funded_at) * 1000;
+    if (portfolioDatePreset === 'custom') {
+      if (portfolioFromDate) {
+        const [year, month, day] = portfolioFromDate.split('-').map(Number);
+        if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+          const fromMs = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
+          if (fundedMs < fromMs) return false;
+        }
+      }
+      if (portfolioToDate) {
+        const [year, month, day] = portfolioToDate.split('-').map(Number);
+        if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+          const toMs = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
+          if (fundedMs > toMs) return false;
+        }
+      }
+    } else if (portfolioDatePreset !== 'all') {
+      const days = portfolioDatePreset === '7d' ? 7 : portfolioDatePreset === '30d' ? 30 : 90;
+      const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+      if (fundedMs < cutoff) return false;
+    }
+    return true;
+  });
+  const portfolioPageCount = Math.max(
+    1,
+    Math.ceil(portfolioFiltered.length / PORTFOLIO_PAGE_SIZE),
+  );
+  const portfolioCurrentPage = Math.min(portfolioPage, portfolioPageCount);
+  const portfolioPageStart = (portfolioCurrentPage - 1) * PORTFOLIO_PAGE_SIZE;
+  const portfolioPageItems = portfolioFiltered.slice(
+    portfolioPageStart,
+    portfolioPageStart + PORTFOLIO_PAGE_SIZE,
+  );
+  const portfolioRangeStart = portfolioFiltered.length ? portfolioPageStart + 1 : 0;
+  const portfolioRangeEnd = portfolioPageStart + portfolioPageItems.length;
+
+  function buildStatementData(): StatementData {
+    const statementItems: WalletActivity[] = [];
+    const seen = new Set<string>();
+    for (const item of portfolioFiltered) {
+      if (item.kind === 'claim') continue;
+      const key = `${item.direction}:${item.kind ?? 'deposit'}:${item.deposit_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      statementItems.push(item);
+    }
+
+    const rows: StatementDocumentRow[] = statementItems.map((item) => {
+      const decimals = item.token_decimals ?? 7;
+      const credential = resolveActivityCredential(
+        item,
+        sentCredentials,
+        linkedIdentityHashes,
+      );
+      const type = credential?.type ?? activityIdentityType(item);
+      const isSent = item.direction === 'sent';
+      const netAmount = formatUnits(activityDisplayAmount(item), decimals);
+      const feeAmount =
+        isSent && item.fee_amount && item.fee_amount !== '0'
+          ? formatUnits(item.fee_amount, decimals)
+          : '';
+      const totalAmount =
+        isSent &&
+        item.kind !== 'transfer' &&
+        item.amount &&
+        item.amount !== activityDisplayAmount(item)
+          ? formatUnits(item.amount, decimals)
+          : netAmount;
+      const fundedAt = Number(item.funded_at);
+      return {
+        date: Number.isFinite(fundedAt)
+          ? new Date(fundedAt * 1000).toISOString()
+          : '',
+        direction: isSent ? 'Sent' : 'Received',
+        kind: item.kind === 'transfer' ? 'Direct transfer' : 'Identity payment',
+        asset: assetSymbol(item),
+        amount: netAmount,
+        fee: feeAmount,
+        total: totalAmount,
+        status: activityStatus(item, address),
+        identityType: type ? displayIdentity(type) : '',
+        credential: credential ? credential.value : '',
+        txHash: activityTxHash(item),
+        depositId: item.kind === 'transfer' ? '' : item.deposit_id,
+      };
+    });
+
+    const totals = new Map<
+      string,
+      { asset: string; decimals: number; sent: bigint; received: bigint }
+    >();
+    for (const item of statementItems) {
+      const symbol = assetSymbol(item);
+      const decimals = Math.max(0, Math.min(18, item.token_decimals ?? 7));
+      const key = `${symbol}:${decimals}`;
+      const entry =
+        totals.get(key) ?? { asset: symbol, decimals, sent: 0n, received: 0n };
+      let rawAmount = 0n;
+      try {
+        rawAmount = BigInt(activityDisplayAmount(item));
+      } catch {
+        continue;
+      }
+      if (item.direction === 'sent') entry.sent += rawAmount;
+      else entry.received += rawAmount;
+      totals.set(key, entry);
+    }
+    const summary: StatementSummaryRow[] = Array.from(totals.values()).map(
+      (entry) => ({
+        asset: entry.asset,
+        sent: formatUnits(entry.sent.toString(), entry.decimals),
+        received: formatUnits(entry.received.toString(), entry.decimals),
+      }),
+    );
+
+    const filters: string[] = [];
+    filters.push(
+      portfolioDirection === 'all'
+        ? 'All directions'
+        : portfolioDirection === 'sent'
+          ? 'Sent only'
+          : portfolioDirection === 'received'
+            ? 'Received only'
+            : 'Refundable only',
+    );
+    filters.push(
+      portfolioToken === 'all'
+        ? 'All assets'
+        : activityTokens.find((token) => token.address === portfolioToken)?.symbol ??
+            'Selected asset',
+    );
+    if (portfolioDatePreset === 'all') {
+      filters.push('All time');
+    } else if (portfolioDatePreset === 'custom') {
+      filters.push(
+        `${portfolioFromDate || 'start'} to ${portfolioToDate || 'today'}`,
+      );
+    } else {
+      filters.push(
+        portfolioDatePreset === '7d'
+          ? 'Last 7 days'
+          : portfolioDatePreset === '30d'
+            ? 'Last 30 days'
+            : 'Last 90 days',
+      );
+    }
+
+    return {
+      walletAddress: address ?? '',
+      filterSummary: filters.join(' · '),
+      generatedAt: new Date(),
+      rows,
+      summary,
+    };
+  }
+
+  const hasStatementRows = portfolioFiltered.some((item) => item.kind !== 'claim');
+
+  function exportStatementCsv() {
+    const data = buildStatementData();
+    const stamp = data.generatedAt.toISOString().slice(0, 10);
+    downloadStatementCsv(data, `handlepay-statement-${stamp}.csv`);
+    setStatementMenuOpen(false);
+  }
+
+  async function exportStatementPdf() {
+    const data = buildStatementData();
+    const stamp = data.generatedAt.toISOString().slice(0, 10);
+    try {
+      await downloadStatementPdf(
+        data,
+        `handlepay-statement-${stamp}.pdf`,
+        statementPassword.trim() || undefined,
+      );
+      setStatementPassword('');
+      setStatementMenuOpen(false);
+    } catch (error) {
+      showError(
+        'Statement could not be created',
+        error,
+        'Could not create the PDF statement. Please try again.',
+      );
+    }
+  }
+  const totalDisplay = hideBalances
+    ? HIDDEN_AMOUNT
+    : !balances.length
+      ? '$0.00'
+      : hasUnpricedBalances && totalUsd === 0
+        ? '—'
+        : `${hasUnpricedBalances ? '~' : ''}${formatUsd(totalUsd)}`;
+  const sendAmountNumber = Number(sendAmount);
+  const selectedSendPrice = selectedSendBalance?.priceUsd ?? null;
+  const sendUsdValue =
+    selectedSendPrice !== null && Number.isFinite(sendAmountNumber) && sendAmountNumber > 0
+      ? sendAmountNumber * selectedSendPrice
+      : null;
+  const isDirectWalletSend = sendIdentityType === 'wallet';
+  const selectedBeneficiary = selectedBeneficiaryId
+    ? beneficiaries.find((item) => item.id === selectedBeneficiaryId) ?? null
+    : null;
+  let sendNetStroops = 0n;
+  try {
+    if (sendAmount.trim()) sendNetStroops = parsePositiveAmount(sendAmount);
+  } catch {
+    sendNetStroops = 0n;
+  }
+  const sendFeeBps = isDirectWalletSend ? 0 : (feePolicy?.transferFeeBps ?? 0);
+  const sendGrossStroops =
+    sendNetStroops > 0n
+      ? isDirectWalletSend
+        ? sendNetStroops
+        : grossForNetAmount(sendNetStroops, sendFeeBps)
+      : 0n;
+  const sendFeeStroops =
+    sendGrossStroops > sendNetStroops
+      ? sendGrossStroops - sendNetStroops
+      : 0n;
+  const identityValidationError = sendIdentityTouched
+    ? (validateIdentityValue(sendIdentityType, sendIdentityValue) ??
+      (sendIdentityType === 'wallet' && sendIdentityValue.trim() === address
+        ? 'Choose a different recipient wallet address.'
+        : null))
+    : null;
+  const sendAmountValidationError = sendAmountTouched
+    ? sendAmountError(
+        sendAmount,
+        selectedSendBalance,
+        isDirectWalletSend,
+        feePolicy?.transferFeeBps ?? 0,
+        feePolicy !== null,
+      )
+    : null;
+  const portfolioGrouped = groupActivitiesByDay(portfolioPageItems);
+  const sendRefundWindowSeconds = refundWindowSecondsFor(
+    sendExpiryPreset,
+    sendCustomExpiryDays,
+  );
+  const sendRefundExpiryDate =
+    sendRefundWindowSeconds !== null
+      ? new Date(Date.now() + Number(sendRefundWindowSeconds) * 1000)
+      : null;
+  const sendExpiryError =
+    sendExpiryTouched && !isDirectWalletSend && sendRefundWindowSeconds === null
+      ? 'Choose a claim window between 1 minute and 30 days.'
+      : null;
+  const linkActions: Array<{ type: string; action: () => void; label: string }> = [
+    { type: 'email', action: linkEmail, label: 'Email' },
+    { type: 'google_oauth', action: linkGoogle, label: 'Google' },
+    { type: 'twitter_oauth', action: linkTwitter, label: 'X / Twitter' },
+    { type: 'discord_oauth', action: linkDiscord, label: 'Discord' },
+    { type: 'github_oauth', action: linkGithub, label: 'GitHub' },
+    { type: 'farcaster', action: linkFarcaster, label: 'Farcaster' },
+  ].filter(({ type }) => !currentAccountTypes.has(type));
+  const actionIsRefund = actionSuccess?.mode === 'refund';
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <button
+          className="brand brand-button"
+          onClick={() => setSection('home')}
+          aria-label="Go to home"
+        >
+          <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
+          <span className="brand-name">handlepay<span>.</span></span>
+        </button>
+        <nav className="side-nav" aria-label="Wallet navigation">
+          <span className="nav-label">Wallet</span>
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-item ${section === item.id ? 'active' : ''}`}
+              onClick={() => setSection(item.id)}
+              aria-current={section === item.id ? 'page' : undefined}
+            >
+              <Icon name={item.icon} size={19} />
+              <span>{item.label}</span>
+              {item.id === 'inbox' && pendingInboxCount > 0 ? (
+                <span className="nav-badge">{pendingInboxCount}</span>
+              ) : null}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-footer">
+          <button
+            className="account-card"
+            onClick={() => setSection('profile')}
+            aria-label="Open profile"
+          >
+            <IdentityStackAvatar
+              identities={profileIdentities}
+              fallback={profileInitial}
+            />
+            <span className="account-copy">
+              <strong>{rawName}</strong>
+              <small>{shortAddress(address)}</small>
+            </span>
+            <Icon name="chevron" size={16} />
+          </button>
+        </div>
+      </aside>
+
+      <div className="app-main">
+        <header className="mobile-topbar">
+          <button
+            className="brand brand-button"
+            onClick={() => setSection('home')}
+            aria-label="Go to home"
+          >
+            <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
+            <span className="brand-name">handlepay<span>.</span></span>
+          </button>
+          <div className="mobile-top-right">
+            <button
+              className="avatar avatar-button"
+              onClick={() => setSection('profile')}
+              aria-label="Open profile"
+            >
+              {profileInitial}
+            </button>
+          </div>
+        </header>
+
+        <main className="page">
+          {message ? (
+            <div className="banner" role="status">
+              <span>{message}</span>
+              <button onClick={() => setMessage('')} aria-label="Dismiss message">×</button>
+            </div>
+          ) : null}
+
+          {section === 'home' ? (
+            <section className="view">
+              <div className="balance-card">
+                <span className="balance-card-glow" aria-hidden="true" />
+                <div className="balance-card-head">
+                  <span className="balance-caption">Total balance</span>
+                  <div className="balance-head-actions">
+                    <button
+                      type="button"
+                      className="balance-visibility-button"
+                      onClick={toggleHideBalances}
+                      aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
+                      aria-pressed={hideBalances}
+                      title={hideBalances ? 'Show balances' : 'Hide balances'}
+                    >
+                      <Icon name={hideBalances ? 'eye' : 'eyeOff'} size={16} />
+                    </button>
+                  </div>
+                </div>
+                <div className="balance-total">
+                  {profileLoading && !balances.length ? '—' : totalDisplay}
+                </div>
+                <div className="balance-footer">
+                  <AddressCopyMenu
+                    address={address}
+                    identities={profileIdentities}
+                    copied={copied}
+                    onCopy={copyText}
+                    variant="balance"
+                  />
+                  <span className="balance-network-note">
+                    {hasUnpricedBalances
+                      ? 'Some assets unpriced'
+                      : `${balances.length} ${balances.length === 1 ? 'asset' : 'assets'}`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="action-grid">
+                <button className="action-button" onClick={() => setSection('send')}>
+                  <span className="action-icon"><Icon name="send" size={19} /></span>
+                  <span>Send</span>
+                </button>
+                <button className="action-button" onClick={() => setSection('receive')}>
+                  <span className="action-icon"><Icon name="receive" size={19} /></span>
+                  <span>Receive</span>
+                </button>
+                <button className="action-button" onClick={() => setSection('inbox')}>
+                  <span className="action-icon">
+                    <Icon name="inbox" size={19} />
+                    {pendingInboxCount > 0 ? (
+                      <span className="action-dot" aria-label={`${pendingInboxCount} pending`} />
+                    ) : null}
+                  </span>
+                  <span>Inbox</span>
+                </button>
+                <button className="action-button" disabled title="Swap is coming soon">
+                  <span className="action-icon"><Icon name="swap" size={19} /></span>
+                  <span>Swap</span>
+                </button>
+              </div>
+
+              {refundableActivity.length ? (
+                <div className="refund-callout" role="status">
+                  <div className="refund-callout-copy">
+                    <strong>
+                      {refundableActivity.length}{' '}
+                      {refundableActivity.length === 1
+                        ? 'payment is refundable'
+                        : 'payments are refundable'}
+                    </strong>
+                    <small>
+                      Unclaimed payments past their refund window can be returned to
+                      your wallet, minus the protocol fee.
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setPortfolioDirection('refundable');
+                      setPortfolioPage(1);
+                      setExpandedActivityId(null);
+                      setSection('portfolio');
+                    }}
+                  >
+                    Review refunds
+                  </button>
+                </div>
+              ) : null}
+
+              <div className="section-head">
+                <h2>Assets</h2>
+                <span className="section-count">
+                  {balances.length ? `${balances.length} held` : ''}
+                </span>
+              </div>
+              <div className="list-card">
+                {profileLoading && !balances.length ? (
+                  <>
+                    <div className="skeleton-row" />
+                    <div className="skeleton-row" />
+                  </>
+                ) : balances.length ? (
+                  balances.map((balance) => (
+                    <div className="asset-row" key={balance.asset}>
+                      <span className="asset-avatar token-avatar">
+                        <TokenLogo symbol={balance.code} size={40} />
+                      </span>
+                      <div className="asset-info">
+                        <strong>{balance.code}</strong>
+                        <small>{assetSubtitle(balance)}</small>
+                      </div>
+                      <div className="asset-figures">
+                        <strong>
+                          {hideBalances ? HIDDEN_AMOUNT : formatTokenAmount(balance.amount)}
+                        </strong>
+                        <small>
+                          {hideBalances
+                            ? HIDDEN_AMOUNT
+                            : balance.valueUsd !== null
+                              ? formatUsd(balance.valueUsd)
+                              : '—'}
+                        </small>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="empty-state compact">
+                    <span className="empty-icon"><Icon name="wallet" size={20} /></span>
+                    <strong>No assets yet</strong>
+                    <p>
+                      {accountExists
+                        ? 'Receive XLM or a Stellar token to see it here.'
+                        : 'Your Stellar account activates when you receive XLM.'}
+                    </p>
+                    <div className="empty-actions">
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setSection('receive')}
+                      >
+                        Receive
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="section-head">
+                <h2>Recent activity</h2>
+                <button className="section-link" onClick={() => setSection('portfolio')}>
+                  View portfolio
+                </button>
+              </div>
+              <div className="list-card">
+                {activity.length ? (
+                  activity.slice(0, 4).map((item) => {
+                    const credential = resolveActivityCredential(
+                      item,
+                      sentCredentials,
+                      linkedIdentityHashes,
+                    );
+                    const expanded = expandedActivityId === item.deposit_id;
+                    return (
+                      <div
+                        className={`activity-entry${expanded ? ' expanded' : ''}`}
+                        key={item.deposit_id}
+                      >
+                        <button
+                          type="button"
+                          className="activity-row"
+                          onClick={() =>
+                            setExpandedActivityId((current) =>
+                              current === item.deposit_id ? null : item.deposit_id,
+                            )
+                          }
+                          aria-expanded={expanded}
+                          aria-controls={`activity-detail-${item.deposit_id}`}
+                        >
+                          <span className="activity-avatar">
+                            <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
+                          </span>
+                          <span className="activity-info">
+                            <strong className="token-amount">
+                              <TokenLogo symbol={assetSymbol(item)} size={15} />
+                              <span>
+                                {activityAmountSign(item)}
+                                {hideBalances
+                                  ? HIDDEN_AMOUNT
+                                  : formatUnits(activityDisplayAmount(item), item.token_decimals)}{' '}
+                                {assetSymbol(item)}
+                              </span>
+                            </strong>
+                            <small className="activity-credential-line">
+                              {activityDescription(item, credential)}
+                              {credential
+                                ? ` · ${shortCredentialValue(credential.type, credential.value)}`
+                                : ''}
+                            </small>
+                            <small className="activity-when">
+                              {formatActivityWhen(item.funded_at)}
+                            </small>
+                          </span>
+                          <span
+                            className={`status-pill ${
+                              (item.direction === 'received' && !item.consumed) || activityIsRefundable(item, address) ? 'status-open' : ''
+                            }`}
+                          >
+                            {activityStatus(item, address)}
+                          </span>
+                          <span className="activity-chevron">
+                            <Icon name="chevron" size={15} />
+                          </span>
+                        </button>
+                        {expanded ? (
+                          <ActivityDetail
+                            item={item}
+                            credential={credential}
+                            hideAmounts={hideBalances}
+                            walletAddress={address}
+                            refundingId={refundingId}
+                            onRefund={refundDeposit}
+                          />
+                        ) : null}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="empty-state compact">
+                    <strong>No activity yet</strong>
+                    <p>Payments you send or receive will show up here.</p>
+                  </div>
+                )}
+              </div>
+            </section>
+          ) : null}
+
+          {section === 'portfolio' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">ACTIVITY &amp; STATEMENTS</p>
+                  <h1>Portfolio</h1>
+                  <p className="view-subtitle">
+                    Review payments you sent and received, filter by date or asset, and
+                    download a statement.
+                  </p>
+                </div>
+                <span className="count-pill">{portfolioFiltered.length}</span>
+              </div>
+
+              <div className="portfolio-toolbar">
+                <div className="portfolio-filter">
+                  <span className="filter-label">Direction</span>
+                  <div className="segmented">
+                    {portfolioDirectionOptions.map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={portfolioDirection === value ? 'active' : ''}
+                        onClick={() => setPortfolioDirection(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="portfolio-filter">
+                  <label className="filter-label" htmlFor="portfolio-token">
+                    Asset
+                  </label>
+                  <select
+                    id="portfolio-token"
+                    className="filter-select"
+                    value={portfolioToken}
+                    onChange={(event) => setPortfolioToken(event.target.value)}
+                  >
+                    <option value="all">All assets</option>
+                    {activityTokens.map((token) => (
+                      <option key={token.address} value={token.address}>
+                        {token.symbol}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="portfolio-filter">
+                  <label className="filter-label" htmlFor="portfolio-date">
+                    Date
+                  </label>
+                  <select
+                    id="portfolio-date"
+                    className="filter-select"
+                    value={portfolioDatePreset}
+                    onChange={(event) =>
+                      setPortfolioDatePreset(
+                        event.target.value as 'all' | '7d' | '30d' | '90d' | 'custom',
+                      )
+                    }
+                  >
+                    <option value="all">All time</option>
+                    <option value="7d">Last 7 days</option>
+                    <option value="30d">Last 30 days</option>
+                    <option value="90d">Last 90 days</option>
+                    <option value="custom">Custom range</option>
+                  </select>
+                </div>
+                {portfolioDatePreset === 'custom' ? (
+                  <div className="portfolio-date-range">
+                    <div className="portfolio-filter">
+                      <label className="filter-label" htmlFor="portfolio-from">
+                        From
+                      </label>
+                      <input
+                        id="portfolio-from"
+                        type="date"
+                        className="filter-input"
+                        value={portfolioFromDate}
+                        max={portfolioToDate || undefined}
+                        onChange={(event) => setPortfolioFromDate(event.target.value)}
+                      />
+                    </div>
+                    <div className="portfolio-filter">
+                      <label className="filter-label" htmlFor="portfolio-to">
+                        To
+                      </label>
+                      <input
+                        id="portfolio-to"
+                        type="date"
+                        className="filter-input"
+                        value={portfolioToDate}
+                        min={portfolioFromDate || undefined}
+                        onChange={(event) => setPortfolioToDate(event.target.value)}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+                <div className="statement-export">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm portfolio-download"
+                    onClick={() => setStatementMenuOpen((open) => !open)}
+                    aria-expanded={statementMenuOpen}
+                    aria-controls="statement-export-panel"
+                    disabled={!hasStatementRows}
+                  >
+                    <Icon name="download" size={15} />
+                    Download statement
+                  </button>
+                  {statementMenuOpen ? (
+                    <div className="statement-export-panel" id="statement-export-panel">
+                      <div className="statement-export-head">
+                        <strong>Export statement</strong>
+                        <small>Clean rows, one entry per payment.</small>
+                      </div>
+                      <div className="statement-export-formats">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={exportStatementCsv}
+                          disabled={!hasStatementRows}
+                        >
+                          <Icon name="download" size={14} />
+                          CSV
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void exportStatementPdf()}
+                          disabled={!hasStatementRows}
+                        >
+                          <Icon name="download" size={14} />
+                          PDF
+                        </button>
+                      </div>
+                      <label className="statement-password-field" htmlFor="statement-password">
+                        <span>PDF password (optional)</span>
+                        <input
+                          id="statement-password"
+                          type="password"
+                          value={statementPassword}
+                          onChange={(event) => setStatementPassword(event.target.value)}
+                          placeholder="No password"
+                          maxLength={64}
+                          autoComplete="new-password"
+                        />
+                      </label>
+                      <small className="statement-export-note">
+                        Password protection applies to PDF downloads. CSV exports stay
+                        unencrypted for spreadsheets.
+                      </small>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {!activitySynced ? (
+                <div className="banner subtle">
+                  <span>
+                    Activity sync is being connected. Payments will appear here once the
+                    indexer is ready.
+                  </span>
+                </div>
+              ) : null}
+
+              {portfolioFiltered.length ? (
+                <>
+                  <div className="activity-days">
+                    {portfolioGrouped.map((group) => (
+                    <div className="activity-day" key={group.key}>
+                      <div className="activity-day-head">
+                        <div className="activity-day-title">
+                          <strong>{group.label}</strong>
+                          {group.dateLabel &&
+                          (group.label === 'Today' || group.label === 'Yesterday') ? (
+                            <span>{group.dateLabel}</span>
+                          ) : null}
+                        </div>
+                        <span className="count-pill">
+                          {group.items.length}{' '}
+                          {group.items.length === 1 ? 'activity' : 'activities'}
+                        </span>
+                      </div>
+                      <div className="list-card portfolio-list">
+                        {group.items.map((item) => {
+                          const credential = resolveActivityCredential(
+                            item,
+                            sentCredentials,
+                            linkedIdentityHashes,
+                          );
+                          const expanded = expandedActivityId === item.deposit_id;
+                          return (
+                            <div
+                              className={`activity-entry${expanded ? ' expanded' : ''}`}
+                              key={item.deposit_id}
+                            >
+                              <button
+                                type="button"
+                                className="activity-row"
+                                onClick={() =>
+                                  setExpandedActivityId((current) =>
+                                    current === item.deposit_id ? null : item.deposit_id,
+                                  )
+                                }
+                                aria-expanded={expanded}
+                                aria-controls={`activity-detail-${item.deposit_id}`}
+                              >
+                                <span className="activity-avatar">
+                                  <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
+                                </span>
+                                <span className="activity-info">
+                                  <strong className="token-amount">
+                                    <TokenLogo symbol={assetSymbol(item)} size={15} />
+                                    <span>
+                                      {activityAmountSign(item)}
+                                      {hideBalances
+                                        ? HIDDEN_AMOUNT
+                                        : formatUnits(activityDisplayAmount(item), item.token_decimals)}{' '}
+                                      {assetSymbol(item)}
+                                    </span>
+                                  </strong>
+                                  <small className="activity-credential-line">
+                                    {activityDescription(item, credential)}
+                                    {credential ? (
+                                      <>
+                                        {' · '}
+                                        <span title={displayIdentityValue(credential.type, credential.value)}>
+                                          {shortCredentialValue(credential.type, credential.value)}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                  </small>
+                                </span>
+                                <span className="activity-side">
+                                  <span className="activity-time">
+                                    {formatActivityTime(item.funded_at)}
+                                  </span>
+                                  <span
+                                    className={`status-pill ${
+                                      (item.direction === 'received' && !item.consumed) || activityIsRefundable(item, address) ? 'status-open' : ''
+                                    }`}
+                                  >
+                                    {activityStatus(item, address)}
+                                  </span>
+                                  <span className="activity-chevron">
+                                    <Icon name="chevron" size={15} />
+                                  </span>
+                                </span>
+                              </button>
+                              {expanded ? (
+                                <ActivityDetail
+                                  item={item}
+                                  credential={credential}
+                                  hideAmounts={hideBalances}
+                                  walletAddress={address}
+                                  refundingId={refundingId}
+                                  onRefund={refundDeposit}
+                                />
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    ))}
+                  </div>
+                  {portfolioPageCount > 1 ? (
+                    <div className="portfolio-pagination">
+                      <span className="portfolio-pagination-summary">
+                        Showing {portfolioRangeStart}–{portfolioRangeEnd} of{' '}
+                        {portfolioFiltered.length}
+                      </span>
+                      <div className="portfolio-pagination-controls">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={portfolioCurrentPage <= 1}
+                          onClick={() => {
+                            setPortfolioPage(portfolioCurrentPage - 1);
+                            setExpandedActivityId(null);
+                          }}
+                        >
+                          Previous
+                        </button>
+                        <span className="portfolio-page-status">
+                          Page {portfolioCurrentPage} of {portfolioPageCount}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={portfolioCurrentPage >= portfolioPageCount}
+                          onClick={() => {
+                            setPortfolioPage(portfolioCurrentPage + 1);
+                            setExpandedActivityId(null);
+                          }}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <div className="empty-card">
+                  <span className="empty-icon big"><Icon name="portfolio" size={24} /></span>
+                  <h2>{activity.length ? 'No matching activity' : 'No activity yet'}</h2>
+                  <p>
+                    {activity.length
+                      ? 'Try widening the date range or choosing a different asset or direction.'
+                      : 'Send a payment or receive one to your identities and it will show up here.'}
+                  </p>
+                  {activity.length ? (
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setPortfolioDirection('all');
+                        setPortfolioToken('all');
+                        setPortfolioDatePreset('all');
+                        setPortfolioFromDate('');
+                        setPortfolioToDate('');
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  ) : (
+                    <button className="btn btn-secondary" onClick={() => setSection('send')}>
+                      Send a payment
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          ) : null}
+
+          {section === 'inbox' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">PAYMENTS TO YOUR IDENTITIES</p>
+                  <h1>Inbox</h1>
+                  <p className="view-subtitle">
+                    Claim payments sent to your email, socials, and other linked identities.
+                  </p>
+                </div>
+              </div>
+
+              {!inboxSynced ? (
+                <div className="banner subtle">
+                  <span>
+                    Inbox sync is being connected. Payments to your linked identities will
+                    appear here once the indexer is ready.
+                  </span>
+                </div>
+              ) : null}
+
+              {inbox.length ? (
+                <>
+                  <div className="inbox-toolbar">
+                    <div className="segmented" role="group" aria-label="Inbox filter">
+                      <button
+                        type="button"
+                        className={inboxFilter === 'unclaimed' ? 'active' : ''}
+                        onClick={() => {
+                          setInboxFilter('unclaimed');
+                          setInboxPage(1);
+                        }}
+                        aria-pressed={inboxFilter === 'unclaimed'}
+                      >
+                        Unclaimed
+                        <span className="inbox-tab-count">{unclaimedInbox.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={inboxFilter === 'all' ? 'active' : ''}
+                        onClick={() => {
+                          setInboxFilter('all');
+                          setInboxPage(1);
+                        }}
+                        aria-pressed={inboxFilter === 'all'}
+                      >
+                        All
+                        <span className="inbox-tab-count">{inbox.length}</span>
+                      </button>
+                    </div>
+                    {claimableDeposits.length > 1 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void openClaimAll()}
+                        disabled={claimingId !== null || !address}
+                      >
+                        {claimingId === 'all'
+                          ? 'Claiming all…'
+                          : `Claim all (${claimableDeposits.length})`}
+                      </button>
+                    ) : null}
+                  </div>
+                  {visibleInbox.length ? (
+                    <div className="deposit-list">
+                      {visibleInbox.map((deposit) => {
+                    const symbol = assetSymbol(deposit);
+                    const settled = settledLabel(deposit);
+                    const linkedCredential = deposit.identity_hash
+                      ? linkedIdentityHashes.get(deposit.identity_hash.trim().toLowerCase()) ?? null
+                      : null;
+                    const credentialText = linkedCredential
+                      ? shortCredentialValue(linkedCredential.type, linkedCredential.value)
+                      : '';
+                    return (
+                      <article className="deposit-card" key={deposit.deposit_id}>
+                        <div className="deposit-top">
+                          <span className="asset-avatar identity-avatar"><ProviderLogo type={deposit.identity_type ?? 'wallet'} size={18} /></span>
+                          <div className="deposit-info">
+                            <strong className="token-amount">
+                              <TokenLogo symbol={symbol} size={15} />
+                              <span>
+                                {hideBalances
+                                  ? HIDDEN_AMOUNT
+                                  : formatUnits(
+                                      deposit.net_amount || deposit.amount,
+                                      deposit.token_decimals,
+                                    )}{' '}
+                                {symbol}
+                              </span>
+                            </strong>
+                            <small>
+                              {deposit.identity_type
+                                ? `${displayIdentity(deposit.identity_type)} payment`
+                                : 'Stellar payment'}
+                              {credentialText ? ` · ${credentialText}` : ''}
+                              {' '}· from {shortAddress(deposit.funder_address)}
+                            </small>
+                          </div>
+                          <div className="deposit-figures">
+                            <strong>{deposit.consumed ? settled : formatDeadline(deposit)}</strong>
+                          </div>
+                        </div>
+                        <div className="deposit-bottom">
+                          <div className="deposit-meta">
+                            <span>{formatDepositDate(deposit.funded_at)}</span>
+                            <span>
+                              {credentialText
+                                ? credentialText
+                                : deposit.identity_type
+                                  ? displayIdentity(deposit.identity_type)
+                                  : 'Identity payment'}
+                            </span>
+                          </div>
+                          {deposit.consumed ? (
+                            <span className="status-pill">{settled}</span>
+                          ) : (
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={() => void claimDeposit(deposit)}
+                              disabled={
+                                claimingId !== null || !address || !deposit.claimable
+                              }
+                              title={
+                                !deposit.claimable
+                                  ? 'Checking this payment on-chain…'
+                                  : undefined
+                              }
+                            >
+                              {claimingId === deposit.deposit_id
+                                ? 'Claiming…'
+                                : 'Claim payment'}
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="empty-card">
+                      <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
+                      <h2>No unclaimed payments</h2>
+                      <p>You&apos;re all caught up. Claimed payments are available under All.</p>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          setInboxFilter('all');
+                          setInboxPage(1);
+                        }}
+                      >
+                        View all payments
+                      </button>
+                    </div>
+                  )}
+                  {inboxPageCount > 1 ? (
+                    <div className="portfolio-pagination">
+                      <span className="portfolio-pagination-summary">
+                        Showing {inboxRangeStart}–{inboxRangeEnd} of {inboxFiltered.length}
+                      </span>
+                      <div className="portfolio-pagination-controls">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={inboxCurrentPage <= 1}
+                          onClick={() => setInboxPage(inboxCurrentPage - 1)}
+                        >
+                          Previous
+                        </button>
+                        <span className="portfolio-page-status">
+                          Page {inboxCurrentPage} of {inboxPageCount}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={inboxCurrentPage >= inboxPageCount}
+                          onClick={() => setInboxPage(inboxCurrentPage + 1)}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <div className="empty-card">
+                  <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
+                  <h2>No payments yet</h2>
+                  <p>
+                    When someone sends a payment to one of your linked identities, it will
+                    show up here ready to claim.
+                  </p>
+                  <button className="btn btn-secondary" onClick={() => setSection('receive')}>
+                    View your identities
+                  </button>
+                </div>
+              )}
+            </section>
+          ) : null}
+
+          {section === 'send' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">SEND STELLAR</p>
+                  <h1>Send a payment</h1>
+                  <p className="view-subtitle">
+                    Pay someone by an identity, or send directly to a Stellar wallet
+                    address for free.
+                  </p>
+                </div>
+              </div>
+              <form className="form-card" onSubmit={(event) => event.preventDefault()}>
+                {prefillNotice ? (
+                  <div className="send-prefill-banner" role="status">
+                    <span>{prefillNotice}</span>
+                    <button
+                      type="button"
+                      className="send-prefill-dismiss"
+                      onClick={() => setPrefillNotice('')}
+                      aria-label="Dismiss payment link notice"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ) : null}
+                <div className="form-group">
+                  <div className="field-head">
+                    <label htmlFor="send-recipient">Recipient</label>
+                    {beneficiaries.length ? (
+                      <div className="beneficiary-picker-wrap">
+                        <div
+                          className={`asset-picker beneficiary-picker ${
+                            beneficiaryMenuOpen ? 'open' : ''
+                          }`}
+                          ref={beneficiaryMenuRef}
+                        >
+                          <button
+                            type="button"
+                            className="asset-picker-trigger beneficiary-picker-trigger"
+                            onClick={() => {
+                              if (sending) return;
+                              const next = !beneficiaryMenuOpen;
+                              setBeneficiaryMenuOpen(next);
+                              setAssetMenuOpen(false);
+                              setIdentityMenuOpen(false);
+                              if (next) {
+                                setExpandedBeneficiaryId(
+                                  selectedBeneficiaryId ??
+                                    (beneficiaries.length === 1
+                                      ? beneficiaries[0].id
+                                      : null),
+                                );
+                              }
+                            }}
+                            aria-haspopup="listbox"
+                            aria-expanded={beneficiaryMenuOpen}
+                            aria-label={
+                              selectedBeneficiary
+                                ? `Saved beneficiaries, selected ${selectedBeneficiary.name}`
+                                : 'Saved beneficiaries'
+                            }
+                            disabled={sending}
+                          >
+                            <Icon name="profile" size={14} />
+                            <span>
+                              {selectedBeneficiary ? selectedBeneficiary.name : 'Beneficiaries'}
+                            </span>
+                            <span className="beneficiary-picker-count">
+                              {beneficiaries.length}
+                            </span>
+                            <Icon name="chevron" size={13} />
+                          </button>
+                          {beneficiaryMenuOpen ? (
+                            <div
+                              className="asset-picker-menu beneficiary-picker-menu"
+                              role="listbox"
+                              aria-label="Saved beneficiaries"
+                            >
+                              {beneficiaries.map((beneficiary) => {
+                                const expanded = expandedBeneficiaryId === beneficiary.id;
+                                return (
+                                  <div
+                                    className="beneficiary-menu-group"
+                                    key={beneficiary.id}
+                                    role="group"
+                                    aria-label={beneficiary.name}
+                                  >
+                                    <div className="beneficiary-menu-row">
+                                      <button
+                                        type="button"
+                                        className={`asset-picker-option beneficiary-menu-option ${
+                                          expanded ? 'active' : ''
+                                        }`}
+                                        onClick={() => {
+                                          if (beneficiary.identities.length === 1) {
+                                            applyBeneficiaryIdentity(
+                                              beneficiary.id,
+                                              beneficiary.identities[0],
+                                            );
+                                            return;
+                                          }
+                                          setExpandedBeneficiaryId(
+                                            expanded ? null : beneficiary.id,
+                                          );
+                                        }}
+                                        aria-expanded={
+                                          beneficiary.identities.length > 1
+                                            ? expanded
+                                            : undefined
+                                        }
+                                      >
+                                        <span className="identity-picker-icon">
+                                          <ProviderLogo
+                                            type={
+                                              beneficiary.identities[0]?.type ?? 'wallet'
+                                            }
+                                            size={16}
+                                          />
+                                        </span>
+                                        <span className="asset-picker-option-copy">
+                                          <strong>{beneficiary.name}</strong>
+                                          <small>
+                                            {beneficiary.identities.length}{' '}
+                                            {beneficiary.identities.length === 1
+                                              ? 'identity'
+                                              : 'identities'}
+                                          </small>
+                                        </span>
+                                        <Icon name="chevron" size={13} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="beneficiary-remove"
+                                        aria-label={`Remove ${beneficiary.name}`}
+                                        onClick={() => removeBeneficiary(beneficiary.id)}
+                                        disabled={sending}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                    {expanded ? (
+                                      <div className="beneficiary-identities">
+                                        {beneficiary.identities.map((identity) => {
+                                          const normalizedValue =
+                                            identity.type === 'wallet'
+                                              ? sendIdentityValue.trim()
+                                              : normalizeIdentityValue(
+                                                  sendIdentityType,
+                                                  sendIdentityValue.trim(),
+                                                );
+                                          const matches =
+                                            sendIdentityType === identity.type &&
+                                            normalizedValue !== '' &&
+                                            normalizedValue === identity.value;
+                                          return (
+                                            <button
+                                              key={`${identity.type}:${identity.value}`}
+                                              type="button"
+                                              role="option"
+                                              aria-selected={matches}
+                                              className={`asset-picker-option beneficiary-identity-option ${
+                                                matches ? 'active' : ''
+                                              }`}
+                                              onClick={() =>
+                                                applyBeneficiaryIdentity(
+                                                  beneficiary.id,
+                                                  identity,
+                                                )
+                                              }
+                                              disabled={sending}
+                                            >
+                                              <span className="identity-picker-icon">
+                                                <ProviderLogo
+                                                  type={identity.type}
+                                                  size={16}
+                                                />
+                                              </span>
+                                              <span className="asset-picker-option-copy">
+                                                <strong>
+                                                  {displayIdentity(identity.type)}
+                                                </strong>
+                                                <small>
+                                                  {shortCredentialValue(
+                                                    identity.type,
+                                                    identity.value,
+                                                  )}
+                                                </small>
+                                              </span>
+                                              {matches ? (
+                                                <Icon name="check" size={14} />
+                                              ) : null}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                        {selectedBeneficiary ? (
+                          <button
+                            type="button"
+                            className="beneficiary-clear-link"
+                            onClick={() => setSelectedBeneficiaryId(null)}
+                            disabled={sending}
+                          >
+                            Clear
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="amount-field recipient-field">
+                    <input
+                      id="send-recipient"
+                      value={sendIdentityValue}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        setSendIdentityValue(next);
+                        if (sendState) setSendState('');
+                        const candidate = next.trim();
+                        const looksLikeWallet =
+                          candidate.startsWith('G') &&
+                          candidate.length >= 48 &&
+                          !candidate.includes('@');
+                        if (isValidStellarPublicKey(candidate) || looksLikeWallet) {
+                          setSendIdentityType('wallet');
+                          setIdentityMenuOpen(false);
+                        } else if (
+                          candidate.startsWith('+') &&
+                          /^\+[1-9]\d{0,14}$/.test(candidate)
+                        ) {
+                          setSendIdentityType('phone');
+                          setIdentityMenuOpen(false);
+                        }
+                      }}
+                      onBlur={() => setSendIdentityTouched(true)}
+                      placeholder={
+                        IDENTITY_TYPES.find((item) => item.name === sendIdentityType)
+                          ?.placeholder
+                      }
+                      maxLength={254}
+                      autoComplete="off"
+                      aria-invalid={identityValidationError ? true : undefined}
+                      disabled={sending}
+                      required
+                    />
+                    <div
+                      className={`asset-picker identity-picker ${
+                        identityMenuOpen ? 'open' : ''
+                      }`}
+                      ref={identityMenuRef}
+                    >
+                      <button
+                        type="button"
+                        className="asset-picker-trigger"
+                        onClick={() => {
+                          if (sending) return;
+                          setIdentityMenuOpen((open) => !open);
+                          setAssetMenuOpen(false);
+                          setBeneficiaryMenuOpen(false);
+                        }}
+                        aria-haspopup="listbox"
+                        aria-expanded={identityMenuOpen}
+                        aria-label={`Select recipient type, currently ${displayIdentity(sendIdentityType)}`}
+                        disabled={sending}
+                      >
+                        <ProviderLogo type={sendIdentityType} size={15} />
+                        <span>{displayIdentity(sendIdentityType)}</span>
+                        <Icon name="chevron" size={13} />
+                      </button>
+                      {identityMenuOpen ? (
+                        <div
+                          className="asset-picker-menu identity-picker-menu"
+                          role="listbox"
+                          aria-label="Recipient identity types"
+                        >
+                          {IDENTITY_TYPES.map((item) => (
+                            <button
+                              key={item.name}
+                              type="button"
+                              role="option"
+                              aria-selected={item.name === sendIdentityType}
+                              className={`asset-picker-option identity-picker-option ${
+                                item.name === sendIdentityType ? 'active' : ''
+                              }`}
+                              disabled={sending}
+                              onClick={() => {
+                                setSendIdentityType(item.name);
+                                setIdentityMenuOpen(false);
+                                setSendState('');
+                                setSendIdentityTouched(false);
+                              }}
+                            >
+                              <span className="identity-picker-icon">
+                                <ProviderLogo type={item.name} size={16} />
+                              </span>
+                              <span className="asset-picker-option-copy">
+                                <strong>{item.label}</strong>
+                                <small>{item.placeholder}</small>
+                              </span>
+                              {item.name === sendIdentityType ? (
+                                <Icon name="check" size={14} />
+                              ) : null}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="field-meta recipient-field-meta">
+                    <span>
+                      {isDirectWalletSend
+                        ? 'Direct Stellar address transfer — no protocol fee'
+                        : `Paid to a ${displayIdentity(sendIdentityType).toLowerCase()} identity`}
+                    </span>
+                    <span>
+                      {isDirectWalletSend
+                        ? 'Arrives immediately'
+                        : 'Recipient claims to their wallet'}
+                    </span>
+                  </div>
+                  {identityValidationError ? (
+                    <p className="field-error" role="alert">
+                      {identityValidationError}
+                    </p>
+                  ) : null}
+                  {!isDirectWalletSend && (recipientPreviewLoading || recipientPreview) ? (
+                    recipientPreviewLoading ? (
+                      <p className="recipient-preview-loading">Checking recipient details…</p>
+                    ) : recipientPreview ? (
+                      recipientPreview.verifiable && recipientPreview.found ? (
+                        <div className="recipient-preview-card">
+                          {recipientPreview.avatarUrl ? (
+                            <img
+                              src={recipientPreview.avatarUrl}
+                              alt=""
+                              className="recipient-preview-avatar"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <span className="recipient-preview-avatar fallback">
+                              <ProviderLogo type={sendIdentityType} size={18} />
+                            </span>
+                          )}
+                          <div className="recipient-preview-copy">
+                            <strong>
+                              {recipientPreview.profileUrl ? (
+                                <a
+                                  href={recipientPreview.profileUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  {recipientPreview.displayName ||
+                                    (recipientPreview.username
+                                      ? `@${recipientPreview.username}`
+                                      : 'Public profile')}
+                                </a>
+                              ) : (
+                                recipientPreview.displayName ||
+                                (recipientPreview.username
+                                  ? `@${recipientPreview.username}`
+                                  : 'Public profile')
+                              )}
+                            </strong>
+                            <small>
+                              {displayIdentity(recipientPreview.provider)}
+                              {recipientPreview.username
+                                ? ` · @${recipientPreview.username}`
+                                : ''}
+                            </small>
+                            {recipientPreview.bio ? (
+                              <p>{recipientPreview.bio}</p>
+                            ) : null}
+                          </div>
+                          <span className="recipient-preview-badge">Public profile</span>
+                        </div>
+                      ) : (
+                        <p className="recipient-preview-note">
+                          {recipientPreview.note ||
+                            'Recipient details could not be verified. Double-check the identity before sending.'}
+                        </p>
+                      )
+                    ) : null
+                  ) : null}
+                </div>
+                <div className="form-group">
+                  <label htmlFor="send-amount">
+                    {isDirectWalletSend ? 'Amount to send' : 'Amount recipient receives'}
+                  </label>
+                  <div className="amount-field">
+                    <input
+                      id="send-amount"
+                      inputMode="decimal"
+                      value={sendAmount}
+                      onChange={(event) => {
+                        setSendAmount(event.target.value);
+                        if (sendState) setSendState('');
+                      }}
+                      onBlur={() => setSendAmountTouched(true)}
+                      placeholder="0.00"
+                      maxLength={48}
+                      disabled={sending}
+                      aria-invalid={sendAmountValidationError ? true : undefined}
+                      required
+                    />
+                    <div
+                      className={`asset-picker ${assetMenuOpen ? 'open' : ''}`}
+                      ref={assetMenuRef}
+                    >
+                      <button
+                        type="button"
+                        className="asset-picker-trigger"
+                        onClick={() => {
+                          if (sending) return;
+                          setAssetMenuOpen((open) => !open);
+                          setIdentityMenuOpen(false);
+                          setBeneficiaryMenuOpen(false);
+                        }}
+                        aria-haspopup="listbox"
+                        aria-expanded={assetMenuOpen}
+                        aria-label={`Select asset to send, currently ${selectedSendSymbol}`}
+                        disabled={sending}
+                      >
+                        <TokenLogo symbol={selectedSendSymbol} size={17} />
+                        <span>{selectedSendSymbol}</span>
+                        <Icon name="chevron" size={13} />
+                      </button>
+                      {assetMenuOpen ? (
+                        <div
+                          className="asset-picker-menu"
+                          role="listbox"
+                          aria-label="Available assets"
+                        >
+                          {sendableBalances.length ? (
+                            sendableBalances.map((balance) => (
+                              <button
+                                key={balance.asset}
+                                type="button"
+                                role="option"
+                                aria-selected={balance.asset === selectedSendBalance?.asset}
+                                className={`asset-picker-option ${
+                                  balance.asset === selectedSendBalance?.asset ? 'active' : ''
+                                }`}
+                                disabled={sending}
+                                onClick={() => {
+                                  setSendAssetKey(balance.asset);
+                                  setAssetMenuOpen(false);
+                                  setSendState('');
+                                }}
+                              >
+                                <span className="asset-avatar small token-avatar">
+                                  <TokenLogo symbol={balance.code} size={34} />
+                                </span>
+                                <span className="asset-picker-option-copy">
+                                  <strong>{balance.code}</strong>
+                                  <small>{assetSubtitle(balance)}</small>
+                                </span>
+                                <span className="asset-picker-option-balance">
+                                  <strong>
+                                    {hideBalances
+                                      ? HIDDEN_AMOUNT
+                                      : formatTokenAmount(balance.amount)}
+                                  </strong>
+                                  <small>
+                                    {hideBalances
+                                      ? HIDDEN_AMOUNT
+                                      : balance.valueUsd !== null
+                                        ? formatUsd(balance.valueUsd)
+                                        : '—'}
+                                  </small>
+                                </span>
+                              </button>
+                            ))
+                          ) : (
+                            <div className="asset-picker-empty">
+                              No funded assets available.
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="field-meta">
+                    <span>
+                      {sendUsdValue !== null
+                        ? `≈ ${formatUsd(sendUsdValue)}`
+                        : 'USD value unavailable'}
+                    </span>
+                    <span>
+                      Available:{' '}
+                      {hideBalances
+                        ? HIDDEN_AMOUNT
+                        : formatTokenAmount(selectedSendBalance?.amount ?? '0')}{' '}
+                      {selectedSendSymbol}
+                    </span>
+                  </div>
+                  {sendAmountValidationError ? (
+                    <p className="field-error" role="alert">
+                      {sendAmountValidationError}
+                    </p>
+                  ) : null}
+                </div>
+                {showBeneficiarySave ? (
+                  <div className="beneficiary-save-block">
+                    <div className="beneficiary-save-row">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={saveBeneficiary}
+                        className="beneficiary-toggle"
+                        onClick={() => setSaveBeneficiary((open) => !open)}
+                        disabled={sending}
+                      >
+                        <span className="toggle-track" aria-hidden="true">
+                          <span className="toggle-thumb" />
+                        </span>
+                        <span>Save as beneficiary</span>
+                      </button>
+                      <span className="help-tip-wrap" ref={beneficiaryHelpRef}>
+                        <button
+                          type="button"
+                          className="help-tip"
+                          aria-label="About saved beneficiaries"
+                          aria-expanded={beneficiaryHelpOpen}
+                          aria-describedby={
+                            beneficiaryHelpOpen ? 'beneficiary-help-tip' : undefined
+                          }
+                          onClick={() => setBeneficiaryHelpOpen((open) => !open)}
+                        >
+                          ?
+                        </button>
+                        {beneficiaryHelpOpen ? (
+                          <span
+                            className="help-tip-bubble"
+                            id="beneficiary-help-tip"
+                            role="tooltip"
+                          >
+                            Saved for next time and stored only locally on this device.
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {saveBeneficiary ? (
+                      selectedBeneficiary ? (
+                        <div className="beneficiary-save-target">
+                          <span>
+                            Saving this identity to <strong>{selectedBeneficiary.name}</strong>.
+                          </span>
+                          <button
+                            type="button"
+                            className="beneficiary-clear-link"
+                            onClick={() => {
+                              setSelectedBeneficiaryId(null);
+                              setBeneficiaryName('');
+                            }}
+                            disabled={sending}
+                          >
+                            Save as new instead
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="beneficiary-name-field">
+                          <label htmlFor="beneficiary-name">Beneficiary name</label>
+                          <input
+                            id="beneficiary-name"
+                            value={beneficiaryName}
+                            onChange={(event) => setBeneficiaryName(event.target.value)}
+                            placeholder="e.g. Alex"
+                            maxLength={40}
+                            autoComplete="off"
+                            disabled={sending}
+                          />
+                        </div>
+                      )
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="fee-breakdown" aria-live="polite">
+                  <div>
+                    <span>Recipient gets exactly</span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={selectedSendSymbol} size={14} />
+                      <span>
+                        {formatUnits(sendNetStroops.toString(), 7)} {selectedSendSymbol}
+                      </span>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>
+                      {isDirectWalletSend
+                        ? 'Protocol fee'
+                        : `Protocol fee (added on top)${
+                            feePolicy ? ` · ${formatFeeBps(sendFeeBps)}` : ''
+                          }`}
+                    </span>
+                    <strong className="token-amount">
+                      {isDirectWalletSend ? (
+                        'Free'
+                      ) : feePolicy ? (
+                        <>
+                          <TokenLogo symbol={selectedSendSymbol} size={14} />
+                          <span>
+                            {formatUnits(sendFeeStroops.toString(), 7)} {selectedSendSymbol}
+                          </span>
+                        </>
+                      ) : (
+                        '—'
+                      )}
+                    </strong>
+                  </div>
+                  <div className="fee-breakdown-total">
+                    <span>You pay in total</span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={selectedSendSymbol} size={14} />
+                      <span>
+                        {formatUnits(sendGrossStroops.toString(), 7)} {selectedSendSymbol}
+                      </span>
+                    </strong>
+                  </div>
+                </div>
+                <p className="form-note fee-note">
+                  {isDirectWalletSend
+                    ? 'Address-to-address transfers are free and settle immediately. Stellar’s network base fee still applies.'
+                    : `${
+                        feePolicy ? formatFeeBps(sendFeeBps) : 'The protocol fee'
+                      } is added on top of the amount you enter, so the recipient receives exactly what you type.`}
+                </p>
+                {!isDirectWalletSend ? (
+                  <div className="send-advanced">
+                    <button
+                      type="button"
+                      className="send-advanced-toggle"
+                      onClick={() => setSendAdvancedOpen((open) => !open)}
+                      aria-expanded={sendAdvancedOpen}
+                      aria-controls="send-advanced-panel"
+                      disabled={sending}
+                    >
+                      <span>Advanced</span>
+                      <small>
+                        {sendAdvancedOpen
+                          ? 'Hide claim window'
+                          : sendRefundWindowSeconds !== null
+                            ? `Claim window · ${
+                                sendExpiryPreset === 'custom'
+                                  ? `${sendCustomExpiryDays.trim() || 'Custom'} day${sendCustomExpiryDays.trim() === '1' ? '' : 's'}`
+                                  : `${sendExpiryPreset.slice(0, -1)} day${sendExpiryPreset === '1d' ? '' : 's'}`
+                              }`
+                            : 'Claim window'}
+                      </small>
+                      <Icon name="chevron" size={13} />
+                    </button>
+                    {sendAdvancedOpen ? (
+                      <div className="form-group send-advanced-panel" id="send-advanced-panel">
+                        <label htmlFor="send-expiry">Claim window</label>
+                        <select
+                          id="send-expiry"
+                          value={sendExpiryPreset}
+                          onChange={(event) => {
+                            setSendExpiryPreset(event.target.value as ExpiryPreset);
+                            setSendExpiryTouched(false);
+                          }}
+                          disabled={sending}
+                        >
+                          <option value="1d">1 day</option>
+                          <option value="3d">3 days</option>
+                          <option value="7d">7 days</option>
+                          <option value="14d">14 days</option>
+                          <option value="30d">30 days</option>
+                          <option value="custom">Custom</option>
+                        </select>
+                        {sendExpiryPreset === 'custom' ? (
+                          <input
+                            id="send-expiry-custom"
+                            type="number"
+                            inputMode="decimal"
+                            min="0.001"
+                            max="30"
+                            step="0.001"
+                            value={sendCustomExpiryDays}
+                            onChange={(event) => {
+                              setSendCustomExpiryDays(event.target.value);
+                            }}
+                            onBlur={() => setSendExpiryTouched(true)}
+                            placeholder="Number of days"
+                            aria-label="Custom claim window in days"
+                            aria-invalid={sendExpiryError ? true : undefined}
+                            disabled={sending}
+                          />
+                        ) : null}
+                        {sendExpiryError ? (
+                          <p className="field-error" role="alert">
+                            {sendExpiryError}
+                          </p>
+                        ) : null}
+                        <p className="form-note">
+                          {sendRefundExpiryDate
+                            ? `Recipient can claim anytime. After ${formatExpiryDate(sendRefundExpiryDate)}, unclaimed funds can be refunded to you, minus the protocol fee.`
+                            : 'Enter a custom claim window between 1 minute and 30 days.'}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+                <button
+                  className={`btn btn-primary btn-block btn-lg send-hold-button ${
+                    sendHoldActive ? 'holding' : ''
+                  }`}
+                  type="button"
+                  disabled={
+                    sending ||
+                    !address ||
+                    (sendIdentityType === 'discord_oauth' &&
+                      recipientPreview?.resolution === 'ambiguous') ||
+                    (sendIdentityTouched && Boolean(identityValidationError)) ||
+                    (sendAmountTouched && Boolean(sendAmountValidationError))
+                  }
+                  onPointerDown={(event) => {
+                    if (event.pointerType === 'mouse' && event.button !== 0) return;
+                    startSendHold();
+                  }}
+                  onPointerUp={cancelSendHold}
+                  onPointerLeave={cancelSendHold}
+                  onPointerCancel={cancelSendHold}
+                  onKeyDown={(event) => {
+                    if (event.repeat) return;
+                    if (event.key === ' ' || event.key === 'Enter') {
+                      event.preventDefault();
+                      startSendHold();
+                    }
+                  }}
+                  onKeyUp={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') {
+                      event.preventDefault();
+                      cancelSendHold();
+                    }
+                  }}
+                  onContextMenu={(event) => event.preventDefault()}
+                  aria-busy={sending}
+                  aria-label={
+                    sending
+                      ? 'Sending payment'
+                      : sendHoldActive
+                        ? 'Keep holding to send payment'
+                        : `Hold for ${SEND_HOLD_SECONDS} seconds to send payment`
+                  }
+                >
+                  <span
+                    className="send-hold-fill"
+                    style={{ transform: `scaleX(${sendHoldProgress})` }}
+                    aria-hidden="true"
+                  />
+                  <span className="send-hold-label">
+                    {sending
+                      ? 'Sending…'
+                      : sendHoldActive
+                        ? `Keep holding… ${Math.max(1, Math.ceil(SEND_HOLD_SECONDS - sendHoldProgress * SEND_HOLD_SECONDS))}s`
+                        : `Hold ${SEND_HOLD_SECONDS}s to send payment`}
+                  </span>
+                </button>
+                {sendState ? (
+                  <p className="form-message" role="status">{sendState}</p>
+                ) : null}
+              </form>
+            </section>
+          ) : null}
+
+          {section === 'receive' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">RECEIVE</p>
+                  <h1>Receive payments</h1>
+                  <p className="view-subtitle">
+                    Share your Stellar address, or let someone pay one of your identities.
+                  </p>
+                </div>
+              </div>
+
+              <div className="receive-card">
+                <div className="receive-card-head">
+                  <span className="asset-avatar native">H</span>
+                  <div>
+                    <small>STELLAR WALLET</small>
+                    <strong>Your receiving address</strong>
+                  </div>
+                </div>
+                <AddressCopyMenu
+                  address={address}
+                  identities={profileIdentities}
+                  copied={copied}
+                  onCopy={copyText}
+                  variant="address-box"
+                />
+                <div className="receive-actions">
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void copyText(address, 'receive-copy')}
+                  >
+                    {copied === 'receive-copy' ? 'Copied' : 'Copy address'}
+                  </button>
+                </div>
+                <p className="card-note">
+                  Send XLM or any Stellar asset to this address.
+                </p>
+              </div>
+
+              <ReceiveQrPanel
+                address={address}
+                identities={linkedIdentities}
+                onScannedLink={applyPaymentLinkPrefill}
+              />
+
+              <div className="section-head">
+                <h2>Pay to an identity</h2>
+                <button className="section-link" onClick={() => setSection('profile')}>
+                  Manage links
+                </button>
+              </div>
+              <div className="list-card">
+                {linkedIdentities.length ? (
+                  linkedIdentities.map((identity) => {
+                    const copyKey = `identity-${identity.type}-${identity.value}`;
+                    return (
+                      <div className="identity-row" key={`${identity.type}:${identity.value}`}>
+                        <span className="asset-avatar provider-logo">
+                          <ProviderLogo type={identity.type} />
+                        </span>
+                        <div className="identity-info">
+                          <strong>{displayIdentity(identity.type)}</strong>
+                          <small>{displayIdentityValue(identity.type, identity.value)}</small>
+                        </div>
+                        <button
+                          className="icon-button subtle"
+                          onClick={() => void copyText(displayIdentityValue(identity.type, identity.value), copyKey)}
+                          aria-label={`Copy ${displayIdentity(identity.type)}`}
+                        >
+                          <Icon name={copied === copyKey ? 'check' : 'copy'} size={16} />
+                        </button>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="empty-state compact">
+                    <strong>No linked identities yet</strong>
+                    <p>Link an account in Profile so people can pay you by that identity.</p>
+                  </div>
+                )}
+              </div>
+              <p className="page-note">
+                Payments sent to an identity wait in your Inbox until you claim them to this
+                wallet.
+              </p>
+            </section>
+          ) : null}
+
+          {section === 'swap' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">SWAP</p>
+                  <h1>Swap assets</h1>
+                </div>
+              </div>
+              <div className="empty-card tall">
+                <span className="empty-icon big"><Icon name="swap" size={26} /></span>
+                <h2>Swap is coming soon</h2>
+                <p>
+                  Token swaps aren&apos;t available yet. Your Stellar assets will work here
+                  when swaps launch.
+                </p>
+                <button className="btn btn-secondary" onClick={() => setSection('home')}>
+                  Back to wallet
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {section === 'profile' ? (
+            <section className="view">
+              <div className="view-head">
+                <div>
+                  <p className="overline">ACCOUNT</p>
+                  <h1>Profile</h1>
+                </div>
+              </div>
+
+              <div className="profile-card">
+                <span className="avatar large">{profileInitial}</span>
+                <div className="profile-copy">
+                  <strong>{rawName}</strong>
+                  <small>{shortAddress(address)}</small>
+                  <AddressCopyMenu
+                    address={address}
+                    identities={profileIdentities}
+                    copied={copied}
+                    onCopy={copyText}
+                    variant="profile-address"
+                  />
+                </div>
+              </div>
+
+              <div className="section-head">
+                <h2>Linked accounts</h2>
+                <span className="section-count">{profileIdentities.length} linked</span>
+              </div>
+              <div className="list-card">
+                {profileIdentities.length ? (
+                  profileIdentities.map((identity) => {
+                    const canUnlink = typeof identity.account.type === 'string';
+                    const unlinkKey = `${identity.type}:${identity.value}`;
+                    return (
+                      <div className="identity-row" key={unlinkKey}>
+                        <span className="asset-avatar provider-logo">
+                          <ProviderLogo type={identity.type} />
+                        </span>
+                        <div className="identity-info">
+                          <strong>{displayIdentity(identity.type)}</strong>
+                          <small>{displayIdentityValue(identity.type, identity.value)}</small>
+                        </div>
+                        {canUnlink ? (
+                          <button
+                            className="unlink-button"
+                            onClick={() => void unlinkIdentity(identity)}
+                            disabled={unlinkingKey !== null}
+                            aria-label={`Unlink ${displayIdentity(identity.type)}`}
+                          >
+                            {unlinkingKey === unlinkKey ? 'Unlinking…' : 'Unlink'}
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="empty-state compact">
+                    <strong>No identities linked</strong>
+                    <p>Link another account below to start receiving identity payments.</p>
+                  </div>
+                )}
+              </div>
+
+              {linkActions.length ? (
+                <>
+                  <div className="section-head"><h2>Link another account</h2></div>
+                  <div className="link-grid">
+                    {linkActions.map(({ type, action, label }) => (
+                      <button
+                        key={label}
+                        className="link-button"
+                        onClick={() => action()}
+                      >
+                        <span className="link-plus">
+                          <ProviderLogo type={type} size={14} />
+                        </span>
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : null}
+              <p className="page-note">
+                Linked identities let people send you payments without your wallet address.
+              </p>
+
+              <div className="section-head"><h2>Appearance</h2></div>
+              <div className="settings-card">
+                <div className="setting-row">
+                  <div>
+                    <strong>Theme</strong>
+                    <small>Monochrome light or dark</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      className={theme === 'light' ? 'active' : ''}
+                      onClick={() => setTheme('light')}
+                    >
+                      <Icon name="sun" size={15} />Light
+                    </button>
+                    <button
+                      className={theme === 'dark' ? 'active' : ''}
+                      onClick={() => setTheme('dark')}
+                    >
+                      <Icon name="moon" size={15} />Dark
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button className="signout-button" onClick={handleSignOut}>
+                <Icon name="logout" size={16} />Sign out
+              </button>
+            </section>
+          ) : null}
+        </main>
+      </div>
+
+      <nav className="mobile-tabbar" aria-label="Wallet navigation">
+        {NAV_ITEMS.filter((item) => item.id !== 'swap').map((item) => (
+          <button
+            key={item.id}
+            className={section === item.id ? 'active' : ''}
+            onClick={() => setSection(item.id)}
+            aria-current={section === item.id ? 'page' : undefined}
+          >
+            <span className="tab-icon">
+              <Icon name={item.icon} size={20} />
+              {item.id === 'inbox' && pendingInboxCount > 0 ? (
+                <i className="tab-dot" />
+              ) : null}
+            </span>
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {claimAllOpen && feePolicy ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => setClaimAllOpen(false)}
+        >
+          <div
+            className="success-dialog claim-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="claim-all-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setClaimAllOpen(false)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <p className="overline">CLAIM ALL</p>
+            <h2 id="claim-all-title">Approve Claim all?</h2>
+            <p className="success-recipient">
+              Claim {claimableDeposits.length} payments in one transaction. Single claims
+              are always free; Claim all includes a {formatFeeBps(feePolicy.bulkClaimFeeBps)}{' '}
+              convenience fee.
+            </p>
+            <div className="success-details claim-confirm-details">
+              {claimAllGroups.map((group) => (
+                <Fragment key={group.tokenAddress}>
+                  <div>
+                    <span>Claim amount ({group.symbol})</span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={group.symbol} size={14} />
+                      {formatUnits(group.claimed.toString(), group.decimals)}{' '}
+                      {group.symbol}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>
+                      Claim all fee ({formatFeeBps(feePolicy.bulkClaimFeeBps)})
+                    </span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={group.symbol} size={14} />
+                      {group.fee > 0n
+                        ? `${formatUnits(group.fee.toString(), group.decimals)} ${group.symbol}`
+                        : `0 ${group.symbol}`}
+                    </strong>
+                  </div>
+                </Fragment>
+              ))}
+              <div>
+                <span>Payout wallet</span>
+                <strong>{shortAddress(address)}</strong>
+              </div>
+              {feePolicy.feeRecipient ? (
+                <div>
+                  <span>Fee recipient</span>
+                  <strong>{shortAddress(feePolicy.feeRecipient)}</strong>
+                </div>
+              ) : null}
+            </div>
+            <p className="form-note claim-confirm-note">
+              The fee is charged only if you approve Claim all. It is collected from your
+              wallet by the batch contract in the same atomic transaction as the claims.
+            </p>
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setClaimAllOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void claimAllDeposits()}
+              >
+                Approve &amp; claim {claimableDeposits.length}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {sendSuccess ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={clearSendSuccess}
+        >
+          <div
+            className="success-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="send-success-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={clearSendSuccess}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="success-emblem" aria-hidden="true">
+              <span className="success-ring ring-one" />
+              <span className="success-ring ring-two" />
+              <span className="success-spark spark-one" />
+              <span className="success-spark spark-two" />
+              <span className="success-spark spark-three" />
+              <span className="success-spark spark-four" />
+              <span className="success-badge">
+                <svg viewBox="0 0 48 48" fill="none">
+                  <path className="success-check" d="M14.5 25.5 21.5 32.5 34 19" />
+                </svg>
+              </span>
+            </div>
+            <p className="overline">PAYMENT SENT</p>
+            <h2 id="send-success-title" className="success-token-heading">
+              <TokenLogo symbol={sendSuccess.symbol} size={24} />
+              <span>
+                {sendSuccess.amount} {sendSuccess.symbol} sent
+              </span>
+            </h2>
+            <p className="success-recipient">
+              to {displayIdentity(sendSuccess.identityType)} ·{' '}
+              {shortCredentialValue(sendSuccess.identityType, sendSuccess.identityValue)}
+            </p>
+            <div className="success-details">
+              {sendSuccess.fee ? (
+                <>
+                  <div>
+                    <span>Protocol fee (added on top)</span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={sendSuccess.symbol} size={13} />
+                      {sendSuccess.fee} {sendSuccess.symbol}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Total paid</span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={sendSuccess.symbol} size={13} />
+                      {sendSuccess.total} {sendSuccess.symbol}
+                    </strong>
+                  </div>
+                </>
+              ) : null}
+              <div>
+                <span>Transaction</span>
+                <strong>{shortAddress(sendSuccess.txHash)}</strong>
+              </div>
+            </div>
+            <a
+              className="btn btn-ghost btn-sm success-link"
+              href={explorerTxUrl(sendSuccess.txHash)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              View transaction
+            </a>
+            <div className="receipt-actions">
+              <SocialShareButton
+                className="btn btn-secondary btn-sm"
+                title="HandlePay payment"
+                text={receiptShareSummary(buildSendReceipt(sendSuccess))}
+                url={explorerTxUrl(sendSuccess.txHash)}
+                onNotice={setReceiptMessage}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildSendReceipt(sendSuccess);
+                  const base = `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}`;
+                  void shareReceiptPng(
+                    receipt,
+                    `${base}.png`,
+                    'HandlePay receipt',
+                    `${receipt.amount} · ${receipt.overline}`,
+                  )
+                    .then((result) => {
+                      if (result === 'downloaded') {
+                        setReceiptMessage('Receipt image downloaded. Attach it to share it.');
+                      } else if (result === 'shared') {
+                        setReceiptMessage('');
+                      }
+                    })
+                    .catch(() =>
+                      setReceiptMessage('Could not create the receipt image.'),
+                    );
+                }}
+              >
+                <Icon name="share" size={14} />
+                Share PNG
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildSendReceipt(sendSuccess);
+                  void downloadReceiptPng(
+                    receipt,
+                    `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}.png`,
+                  )
+                    .then(() => setReceiptMessage('PNG receipt downloaded.'))
+                    .catch(() =>
+                      setReceiptMessage('Could not create the receipt image.'),
+                    );
+                }}
+              >
+                <Icon name="download" size={14} />
+                Download PNG
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildSendReceipt(sendSuccess);
+                  void downloadReceiptPdf(
+                    receipt,
+                    `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}.pdf`,
+                  )
+                    .then(() => setReceiptMessage('PDF receipt downloaded.'))
+                    .catch(() =>
+                      setReceiptMessage('Could not create the PDF receipt.'),
+                    );
+                }}
+              >
+                <Icon name="download" size={14} />
+                PDF receipt
+              </button>
+            </div>
+            {receiptMessage ? (
+              <p className="receipt-message" role="status">
+                {receiptMessage}
+              </p>
+            ) : null}
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  clearSendSuccess();
+                  setSection('portfolio');
+                }}
+              >
+                View portfolio
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={clearSendSuccess}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {actionSuccess ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={clearActionSuccess}
+        >
+          <div
+            className="success-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="action-success-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={clearActionSuccess}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="success-emblem" aria-hidden="true">
+              <span className="success-ring ring-one" />
+              <span className="success-ring ring-two" />
+              <span className="success-spark spark-one" />
+              <span className="success-spark spark-two" />
+              <span className="success-spark spark-three" />
+              <span className="success-spark spark-four" />
+              <span className="success-badge">
+                <svg viewBox="0 0 48 48" fill="none">
+                  <path className="success-check" d="M14.5 25.5 21.5 32.5 34 19" />
+                </svg>
+              </span>
+            </div>
+            <p className="overline">
+              {actionIsRefund
+                ? 'PAYMENT REFUNDED'
+                : actionSuccess.count > 1
+                  ? 'CLAIM ALL COMPLETE'
+                  : 'PAYMENT CLAIMED'}
+            </p>
+            <h2
+              id="action-success-title"
+              className={
+                actionSuccess.count > 1 && !actionIsRefund
+                  ? undefined
+                  : 'success-token-heading'
+              }
+            >
+              {actionIsRefund ? (
+                <>
+                  <TokenLogo symbol={actionSuccess.groups[0]?.symbol ?? 'XLM'} size={24} />
+                  <span>
+                    {actionSuccess.groups[0]?.amount ?? ''}{' '}
+                    {actionSuccess.groups[0]?.symbol ?? ''} refunded
+                  </span>
+                </>
+              ) : actionSuccess.count > 1 ? (
+                `${actionSuccess.count} payments claimed`
+              ) : (
+                <>
+                  <TokenLogo symbol={actionSuccess.groups[0]?.symbol ?? 'XLM'} size={24} />
+                  <span>
+                    {actionSuccess.groups[0]?.amount ?? ''}{' '}
+                    {actionSuccess.groups[0]?.symbol ?? ''} claimed
+                  </span>
+                </>
+              )}
+            </h2>
+            <p className="success-recipient">
+              {actionIsRefund ? 'Returned to your Stellar wallet' : 'Added to your Stellar wallet'}
+              {address ? ` · ${shortAddress(address)}` : ''}.
+            </p>
+            <div className="success-details">
+              {actionSuccess.groups.map((group, index) => (
+                <Fragment key={`${group.symbol}-${index}`}>
+                  <div>
+                    <span>
+                      {actionIsRefund
+                        ? actionSuccess.groups.length > 1
+                          ? `Refunded (${group.symbol})`
+                          : 'Refunded'
+                        : actionSuccess.groups.length > 1
+                          ? `Claimed (${group.symbol})`
+                          : 'Claimed'}
+                    </span>
+                    <strong className="token-amount">
+                      <TokenLogo symbol={group.symbol} size={13} />
+                      {group.amount} {group.symbol}
+                    </strong>
+                  </div>
+                  {group.fee ? (
+                    <div>
+                      <span>
+                        {actionIsRefund
+                          ? `Protocol fee retained (${group.symbol})`
+                          : `Claim all fee (${group.symbol})`}
+                      </span>
+                      <strong className="token-amount">
+                        <TokenLogo symbol={group.symbol} size={13} />
+                        {group.fee} {group.symbol}
+                      </strong>
+                    </div>
+                  ) : null}
+                </Fragment>
+              ))}
+              <div>
+                <span>Transaction</span>
+                <strong>{shortAddress(actionSuccess.txHash)}</strong>
+              </div>
+            </div>
+            <a
+              className="btn btn-ghost btn-sm success-link"
+              href={explorerTxUrl(actionSuccess.txHash)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              View transaction
+            </a>
+            <div className="receipt-actions">
+              <SocialShareButton
+                className="btn btn-secondary btn-sm"
+                title="HandlePay payment"
+                text={receiptShareSummary(buildActionReceipt(actionSuccess, address))}
+                url={explorerTxUrl(actionSuccess.txHash)}
+                onNotice={setReceiptMessage}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildActionReceipt(actionSuccess, address);
+                  const base = `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}`;
+                  void shareReceiptPng(
+                    receipt,
+                    `${base}.png`,
+                    'HandlePay receipt',
+                    `${receipt.amount} · ${receipt.overline}`,
+                  )
+                    .then((result) => {
+                      if (result === 'downloaded') {
+                        setReceiptMessage('Receipt image downloaded. Attach it to share it.');
+                      } else if (result === 'shared') {
+                        setReceiptMessage('');
+                      }
+                    })
+                    .catch(() =>
+                      setReceiptMessage('Could not create the receipt image.'),
+                    );
+                }}
+              >
+                <Icon name="share" size={14} />
+                Share PNG
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildActionReceipt(actionSuccess, address);
+                  void downloadReceiptPng(
+                    receipt,
+                    `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}.png`,
+                  )
+                    .then(() => setReceiptMessage('PNG receipt downloaded.'))
+                    .catch(() =>
+                      setReceiptMessage('Could not create the receipt image.'),
+                    );
+                }}
+              >
+                <Icon name="download" size={14} />
+                Download PNG
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const receipt = buildActionReceipt(actionSuccess, address);
+                  void downloadReceiptPdf(
+                    receipt,
+                    `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}.pdf`,
+                  )
+                    .then(() => setReceiptMessage('PDF receipt downloaded.'))
+                    .catch(() =>
+                      setReceiptMessage('Could not create the PDF receipt.'),
+                    );
+                }}
+              >
+                <Icon name="download" size={14} />
+                PDF receipt
+              </button>
+            </div>
+            {receiptMessage ? (
+              <p className="receipt-message" role="status">
+                {receiptMessage}
+              </p>
+            ) : null}
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  clearActionSuccess();
+                  setSection('portfolio');
+                }}
+              >
+                View portfolio
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={clearActionSuccess}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {errorDialog ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => setErrorDialog(null)}
+        >
+          <div
+            className="success-dialog error-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="error-dialog-title"
+            aria-describedby="error-dialog-message"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setErrorDialog(null)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="error-emblem" aria-hidden="true">
+              <span className="error-badge">
+                <svg viewBox="0 0 48 48" fill="none">
+                  <path d="M24 14v14" stroke="currentColor" strokeWidth="3.6" strokeLinecap="round" />
+                  <circle cx="24" cy="34" r="2.2" fill="currentColor" />
+                </svg>
+              </span>
+            </div>
+            <p className="overline">SOMETHING WENT WRONG</p>
+            <h2 id="error-dialog-title">{errorDialog.title}</h2>
+            <p className="error-dialog-message" id="error-dialog-message">
+              {errorDialog.message}
+            </p>
+            <div className="success-actions single-action">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setErrorDialog(null)}
+              >
+                Got it
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
