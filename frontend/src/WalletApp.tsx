@@ -117,6 +117,15 @@ const NAV_ITEMS = [
 const HIDDEN_AMOUNT = '••••••';
 const SEND_HOLD_MS = 2000;
 const SEND_HOLD_SECONDS = SEND_HOLD_MS / 1000;
+const HAPTIC_START_MS = 8;
+const HAPTIC_COMPLETE_MS = 14;
+
+function triggerHaptic(durationMs: number) {
+  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  navigator.vibrate(durationMs);
+}
+
 const DEFAULT_IDLE_LOCK_MINUTES = 10;
 const IDLE_LOCK_MINUTES_STORAGE_KEY = 'fliud-idle-lock-minutes';
 const SECTION_STORAGE_KEY = 'fliud-active-section-v1';
@@ -3981,6 +3990,13 @@ export function WalletApp({
   const linkedIdentitySignature = linkedIdentities
     .map((identity) => `${identity.type}:${identity.value}`)
     .join('\u0001');
+  const trimmedSendIdentityValue = sendIdentityValue.trim();
+  const sendRecipientIsSelf = isSelfRecipient(
+    sendIdentityType,
+    trimmedSendIdentityValue,
+    address,
+    linkedIdentities,
+  );
   const hasPrivyAccountList = Array.isArray(user?.linkedAccounts);
   const profileIdentities: PrivyIdentityEntry[] = hasPrivyAccountList
     ? privyEntries
@@ -4656,6 +4672,7 @@ export function WalletApp({
     if (
       !identityToken ||
       !value ||
+      sendRecipientIsSelf ||
       sendIdentityType === 'wallet' ||
       validateIdentityValue(sendIdentityType, value)
     ) {
@@ -4702,7 +4719,13 @@ export function WalletApp({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [identityToken, sendIdentityType, sendIdentityValue, address]);
+  }, [
+    identityToken,
+    sendIdentityType,
+    sendIdentityValue,
+    address,
+    sendRecipientIsSelf,
+  ]);
 
   function findSendBalanceByAssetCode(code: string | null) {
     if (!code) return null;
@@ -6129,6 +6152,7 @@ export function WalletApp({
     const duration = SEND_HOLD_MS;
     const startedAt = performance.now();
     sendHoldStartedAt.current = startedAt;
+    triggerHaptic(HAPTIC_START_MS);
     setSendHoldActive(true);
     setSendHoldProgress(0);
     const complete = () => {
@@ -6137,6 +6161,7 @@ export function WalletApp({
       sendHoldStartedAt.current = null;
       setSendHoldActive(false);
       setSendHoldProgress(0);
+      triggerHaptic(HAPTIC_COMPLETE_MS);
       void submitIdentityPayment();
     };
     let lastShownProgress = 0;
@@ -6950,13 +6975,6 @@ export function WalletApp({
     ? beneficiaries.filter((item) => beneficiaryMatchesSearch(item, beneficiarySearch))
     : beneficiaries;
   let beneficiarySaveIdentity: BeneficiaryIdentity | null = null;
-  const trimmedSendIdentityValue = sendIdentityValue.trim();
-  const sendRecipientIsSelf = isSelfRecipient(
-    sendIdentityType,
-    trimmedSendIdentityValue,
-    address,
-    linkedIdentities,
-  );
   const selfRecipientWarning = sendRecipientIsSelf
     ? isDirectWalletSend
       ? "You're sending to your own wallet address. This will be a self-transfer."
@@ -7017,7 +7035,7 @@ export function WalletApp({
       ? 'success'
       : null;
   const recipientPreviewKey =
-    !isDirectWalletSend && recipientPreview
+    !isDirectWalletSend && !sendRecipientIsSelf && recipientPreview
       ? recipientConfirmationKey(
           sendIdentityType,
           sendIdentityType === 'discord_oauth' &&
@@ -7032,6 +7050,7 @@ export function WalletApp({
   );
   const recipientPreviewNeedsConfirmation = Boolean(
     recipientPreview &&
+      !sendRecipientIsSelf &&
       recipientPreview.status === 'warning' &&
       recipientPreview.resolution !== 'ambiguous' &&
       recipientPreviewKey,
@@ -7043,6 +7062,7 @@ export function WalletApp({
     validateIdentityValue(sendIdentityType, trimmedSendIdentityValue) === null;
   const recipientPreviewBlocking =
     !isDirectWalletSend &&
+    !sendRecipientIsSelf &&
     recipientIdentityValid &&
     (recipientPreviewLoading || recipientPreviewAwaitingConfirmation);
   let sendNetStroops = 0n;
@@ -8705,7 +8725,9 @@ export function WalletApp({
                       <span>{selfRecipientWarning}</span>
                     </p>
                   ) : null}
-                  {!isDirectWalletSend && (recipientPreviewLoading || recipientPreview) ? (
+                  {!isDirectWalletSend &&
+                  !sendRecipientIsSelf &&
+                  (recipientPreviewLoading || recipientPreview) ? (
                     recipientPreviewLoading ? (
                       <p className="recipient-preview-loading">Checking recipient details…</p>
                     ) : recipientPreview ? (
