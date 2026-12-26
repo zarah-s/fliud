@@ -1,0 +1,18 @@
+[package]
+name = "fliud-router"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+fliud-types = { path = "../../crates/fliud-types" }
+num-bigint = { version = "0.4", default-features = false }
+soroban-sdk = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+fliud-policy = { path = "../fliud-policy" }
+soroban-sdk = { workspace = true, features = ["testutils"] }

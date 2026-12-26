@@ -1,0 +1,17 @@
+[package]
+name = "fliud-verifier"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+fliud-types = { path = "../../crates/fliud-types" }
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+fliud-test-fixtures = { path = "../../crates/fliud-test-fixtures" }
+soroban-sdk = { workspace = true, features = ["testutils"] }

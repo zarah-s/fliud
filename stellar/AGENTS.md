@@ -50,7 +50,7 @@ stellar contract invoke \
   -- hello --to world
 ```
 
-The contracts expose the HandlePay router, vault, policy, and verifier interfaces. `stellar contract invoke --id <id> -- -h` prints the generated CLI for the deployed contract.
+The contracts expose the Fliud router, vault, policy, and verifier interfaces. `stellar contract invoke --id <id> -- -h` prints the generated CLI for the deployed contract.
 
 ## Further reading
 

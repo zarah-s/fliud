@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy HandlePay contracts to a Soroban network and wire them together.
+# Deploy Fliud contracts to a Soroban network and wire them together.
 #
 # Usage:
 #   stellar/scripts/deploy-testnet.sh --source <identity> [--network testnet] \
@@ -66,7 +66,7 @@ for i in "${!TYPES[@]}"; do
     fi
   done
 done
-for name in handlepay_verifier handlepay_policy handlepay_router handlepay_vault handlepay_batch; do
+for name in fliud_verifier fliud_policy fliud_router fliud_vault fliud_batch; do
   [ -f "$WASM/$name.wasm" ] || { echo "missing $WASM/$name.wasm; run 'stellar contract build' first" >&2; exit 1; }
 done
 
@@ -87,14 +87,14 @@ deploy() {
     --alias "$alias"
 }
 
-VERIFIER=$(deploy handlepay_verifier "handlepay_verifier_${NETWORK}")
-ROUTER=$(deploy handlepay_router "handlepay_router_${NETWORK}")
-POLICY=$(deploy handlepay_policy "handlepay_policy_${NETWORK}")
-BATCH=$(deploy handlepay_batch "handlepay_batch_${NETWORK}")
+VERIFIER=$(deploy fliud_verifier "fliud_verifier_${NETWORK}")
+ROUTER=$(deploy fliud_router "fliud_router_${NETWORK}")
+POLICY=$(deploy fliud_policy "fliud_policy_${NETWORK}")
+BATCH=$(deploy fliud_batch "fliud_batch_${NETWORK}")
 VAULT_IDS=()
 for i in "${!TYPES[@]}"; do
   t=${TYPES[$i]}
-  VAULT_IDS[$i]=$(deploy handlepay_vault "handlepay_vault_${t}_${NETWORK}")
+  VAULT_IDS[$i]=$(deploy fliud_vault "fliud_vault_${t}_${NETWORK}")
 done
 
 echo "Initializing policy..." >&2
@@ -153,8 +153,8 @@ Set in backend/.env:
   ROUTER_ID=$ROUTER
   BATCH_ID=$BATCH
   RPC_SOURCE_ACCOUNT=<funded G... account for read-only simulations>
-  PROVER_URL=<http-prover URL>
-  PROVER_AUTH_TOKEN=<http-prover AUTH_TOKEN>
+  PROVER_URL=<zk-prover URL>
+  PROVER_AUTH_TOKEN=<zk-prover AUTH_TOKEN>
   PRIVY_APP_ID / PRIVY_APP_SECRET / DATABASE_URL
 
 The browser talks only to the wallet backend; never put PROVER_AUTH_TOKEN in frontend

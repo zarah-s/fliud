@@ -1,13 +1,14 @@
-# HandlePay Soroban contracts
+# Fliud Soroban contracts
 
-This workspace contains the Stellar/Soroban contracts for HandlePay.
+This workspace contains the Soroban contracts for Fliud.
 
-- `contracts/handlepay-router` — owns deposits, settlements, refunds, signer-key allowlist, and proof-backed owner cache
-- `contracts/handlepay-vault` — user-facing `fund`, `claim`, `refresh_proof`, and `refund` instructions; one instance per `identity_type`
-- `contracts/handlepay-policy` — frozen fee rate and fee receipt
-- `contracts/handlepay-verifier` — embedded v4 Sunspot/gnark Groth16 + BSB22 Pedersen BN254 verifier
-- `crates/handlepay-types` — shared identity hashes, attestations, deposits, and owner cache types
-- `crates/handlepay-test-fixtures` — real v4 Sunspot proof, public witness, and expected outputs for host tests
+- `contracts/fliud-router` — owns deposits, settlements, refunds, signer-key allowlist, and proof-backed owner cache
+- `contracts/fliud-vault` — user-facing `fund`, `claim`, `refresh_proof`, and `refund` instructions; one instance per `identity_type`
+- `contracts/fliud-batch` — atomic Claim all across vaults with an on-chain convenience fee
+- `contracts/fliud-policy` — frozen fee rate and fee receipt
+- `contracts/fliud-verifier` — embedded v5 Sunspot/gnark Groth16 + BSB22 Pedersen BN254 verifier
+- `crates/fliud-types` — shared identity hashes, attestations, deposits, and owner cache types
+- `crates/fliud-test-fixtures` — real v5 Sunspot proof, public witness, and expected outputs for host tests
 - `scripts/deploy-testnet.sh` — deploy and wire all contracts on a Soroban network
 
 Build and test from this directory:
