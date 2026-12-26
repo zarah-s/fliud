@@ -5,7 +5,8 @@
 //
 // The daemon serves requests in order, one at a time; this client hands them over as they come
 // (the Prover's concurrency gate is in front of it) and matches responses by id. If the daemon
-// exits, every request in flight fails and the next request starts it again.
+// exits, every request in flight fails and the daemon is respawned automatically; requests wait
+// for it to load the key again.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { sunspotCcsPath, type ProverConfig } from './config.js';
@@ -28,6 +29,9 @@ export class SunspotDaemon {
   private starting?: Promise<SunspotdReady>;
   private pending = new Map<string, Pending>();
   private nextId = 1;
+  private closing = false;
+  private restartTimer?: NodeJS.Timeout;
+  private restartDelayMs = 1_000;
   info?: SunspotdReady;
 
   constructor(private readonly cfg: ProverConfig) {}
@@ -40,7 +44,14 @@ export class SunspotDaemon {
   start(): Promise<SunspotdReady> {
     if (this.running && this.info) return Promise.resolve(this.info);
     if (this.starting) return this.starting;
-    this.starting = this.spawnDaemon().finally(() => { this.starting = undefined; });
+    this.closing = false;
+    this.clearRestartTimer();
+    this.starting = this.spawnDaemon()
+      .then((info) => {
+        this.restartDelayMs = 1_000;
+        return info;
+      })
+      .finally(() => { this.starting = undefined; });
     return this.starting;
   }
 
@@ -60,6 +71,8 @@ export class SunspotDaemon {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    this.clearRestartTimer();
     const child = this.child;
     if (!child) return;
     this.child = undefined;
@@ -69,6 +82,29 @@ export class SunspotDaemon {
       const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5_000);
       child.once('exit', () => { clearTimeout(timer); resolve(); });
     });
+  }
+
+  private clearRestartTimer(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+  }
+
+  private scheduleRestart(): void {
+    if (this.closing || this.restartTimer) return;
+    const delay = this.restartDelayMs;
+    this.restartDelayMs = Math.min(this.restartDelayMs * 2, 30_000);
+    console.error(`sunspotd exited; restarting in ${delay} ms`);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = undefined;
+      if (this.closing) return;
+      void this.start().catch((e) => {
+        console.error(`sunspotd restart failed: ${(e as Error).message}`);
+        this.scheduleRestart();
+      });
+    }, delay);
+    this.restartTimer.unref();
   }
 
   private spawnDaemon(): Promise<SunspotdReady> {
@@ -87,15 +123,22 @@ export class SunspotDaemon {
       }
       this.child = child;
       let ready = false;
+      let dead = false;
       const fail = (message: string) => {
+        if (dead) return;
+        dead = true;
         const err = new Error(message);
         if (!ready) reject(err);
         for (const p of this.pending.values()) p.reject(err);
         this.pending.clear();
-        if (this.child === child) { this.child = undefined; this.info = undefined; }
+        if (this.child === child) {
+          this.child = undefined;
+          this.info = undefined;
+          if (!this.closing) this.scheduleRestart();
+        }
       };
-      child.on('error', (e) => fail(`sunspotd not runnable at "${sunspotdBin}": ${e.message}`));
-      child.on('exit', (code, signal) => fail(`sunspotd exited (${signal ?? `code ${code}`})`));
+      child.once('error', (e) => fail(`sunspotd not runnable at "${sunspotdBin}": ${e.message}`));
+      child.once('exit', (code, signal) => fail(`sunspotd exited (${signal ?? `code ${code}`})`));
       const lines = createInterface({ input: child.stdout! });
       lines.on('line', (text) => {
         let msg: any;

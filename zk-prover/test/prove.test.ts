@@ -43,7 +43,7 @@ test('reads the iat out of a Sunspot public witness and rejects other layouts', 
   assert.throws(() => stellarIat(badHeader), /public witness header/);
 });
 
-test('sunspotd client: starts the daemon once, matches responses by id, fails pending requests when it dies', async () => {
+test('sunspotd client: starts the daemon once, matches responses by id, respawns after it dies', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fliud-sunspotd-test-'));
   try {
     // A stand-in daemon speaking the protocol: ready line, then one response per request line.
@@ -83,9 +83,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     const [a, b] = await Promise.all([client.prove(Buffer.from('w1')), client.prove(Buffer.from('w2'))]);
     assert.equal(a.proof.toString(), 'proof:w1');
     assert.equal(b.publicWitness.toString(), 'pw:w2');
-    // The daemon dies mid-request: that request fails, the next one restarts the daemon.
+    // The daemon dies mid-request: that request fails, then the client respawns it on its own.
     await assert.rejects(() => client.prove(Buffer.from('die')), /sunspotd exited/);
-    assert.equal(client.running, false);
+    const deadline = Date.now() + 5_000;
+    while (!(client.running && client.info)) {
+      assert.ok(Date.now() < deadline, 'daemon did not respawn after exiting');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     const c = await client.prove(Buffer.from('w3'));
     assert.equal(c.proof.toString(), 'proof:w3');
     await client.close();

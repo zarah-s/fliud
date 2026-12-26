@@ -150,6 +150,33 @@ export type PreparedRefund = {
   recipient: string;
 };
 
+function errorMessageFrom(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const message = value.trim();
+    return message && !/^\d{3}$/.test(message) ? message : null;
+  }
+  if (value && typeof value === 'object' && 'message' in value) {
+    return errorMessageFrom((value as { message?: unknown }).message);
+  }
+  return null;
+}
+
+function statusFallbackMessage(status: number): string {
+  if (status === 429) return 'Too many requests. Please wait a moment and try again.';
+  if (status === 400 || status === 422) {
+    return 'That request could not be completed. Please check the details and try again.';
+  }
+  if (status === 401 || status === 403) {
+    return 'Your session is no longer valid. Please sign in again.';
+  }
+  if (status === 404) return 'That item could not be found. Refresh and try again.';
+  if (status === 409) return 'That action is no longer available. Refresh and try again.';
+  if (status >= 500) {
+    return 'The wallet service is temporarily unavailable. Please try again shortly.';
+  }
+  return 'The wallet service could not complete that request. Please try again.';
+}
+
 async function request<T>(
   path: string,
   identityToken: string,
@@ -173,8 +200,26 @@ async function request<T>(
       await new Promise((resolve) => setTimeout(resolve, 600));
     }
   }
-  const result = await response.json().catch(() => null) as { error?: string } | null;
-  if (!response.ok) throw new Error(result?.error ?? `Wallet service returned ${response.status}`);
+  const text = await response.text().catch(() => '');
+  let result: unknown = null;
+  if (text) {
+    try {
+      result = JSON.parse(text);
+    } catch {
+      result = null;
+    }
+  }
+  if (!response.ok) {
+    const body = result && typeof result === 'object' ? result as {
+      error?: unknown;
+      message?: unknown;
+    } : null;
+    const message =
+      errorMessageFrom(body?.error) ??
+      errorMessageFrom(body?.message) ??
+      statusFallbackMessage(response.status);
+    throw new Error(message);
+  }
   return result as T;
 }
 

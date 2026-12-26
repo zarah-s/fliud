@@ -548,6 +548,58 @@ function displayIdentity(type: string) {
   return IDENTITY_TYPES.find((identity) => identity.name === type)?.label ?? type;
 }
 
+const EMAIL_IDENTITY_TYPES = new Set<IdentityTypeName>([
+  'email',
+  'google_oauth',
+  'linkedin_oauth',
+  'apple_oauth',
+]);
+
+function detectSendIdentityType(
+  value: string,
+  currentType: IdentityTypeName,
+): IdentityTypeName | null {
+  const candidate = value.trim();
+  if (!candidate) return null;
+  if (
+    isValidStellarPublicKey(candidate) ||
+    /^G[A-Z2-7]{47,}$/.test(candidate)
+  ) {
+    return 'wallet';
+  }
+  if (/^\+[1-9]\d{0,14}$/.test(candidate)) return 'phone';
+  if (
+    !EMAIL_IDENTITY_TYPES.has(currentType) &&
+    validateIdentityValue('email', candidate) === null
+  ) {
+    return 'email';
+  }
+  return null;
+}
+
+function isSelfRecipient(
+  type: IdentityTypeName,
+  value: string,
+  address: string | null | undefined,
+  identities: LinkedIdentityView[],
+): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || validateIdentityValue(type, trimmed) !== null) return false;
+  if (type === 'wallet') return Boolean(address && trimmed === address);
+  const normalized = normalizeIdentityValue(type, trimmed);
+  return identities.some((identity) => {
+    const identityType = identity.type as IdentityTypeName;
+    if (type === 'email') {
+      if (!EMAIL_IDENTITY_TYPES.has(identityType)) return false;
+    } else if (identity.type !== type) {
+      return false;
+    }
+    return (
+      normalizeIdentityValue(identityType, identity.value.trim()) === normalized
+    );
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -2114,6 +2166,20 @@ function formatUserError(error: unknown, fallback: string): string {
   }
   if (/failed to fetch|networkerror|network request failed|load failed|fetch failed/i.test(raw)) {
     return 'The wallet service could not be reached. Check your internet connection and try again.';
+  }
+  if (
+    /^Wallet service returned \d{3}$/i.test(raw) ||
+    /^Proof service is unavailable \(\d{3}\)$/i.test(raw) ||
+    /service (is )?(temporarily )?unavailable/i.test(raw) ||
+    /\b50[234]\b/.test(raw)
+  ) {
+    return 'The wallet service is temporarily unavailable. Please try again shortly.';
+  }
+  if (/^request failed$/i.test(raw)) {
+    return 'Something went wrong on our side. Please try again.';
+  }
+  if (/^Proof generation failed$/i.test(raw)) {
+    return 'The claim proof could not be generated right now. Please try again shortly.';
   }
   if (/account not found/i.test(raw)) {
     return 'Your account needs a small XLM balance to activate before it can send or claim.';
@@ -5239,8 +5305,7 @@ export function WalletApp({
     const completed =
       sendIdentityTouched &&
       trimmed !== '' &&
-      validateIdentityValue(sendIdentityType, trimmed) === null &&
-      !(sendIdentityType === 'wallet' && trimmed === address);
+      validateIdentityValue(sendIdentityType, trimmed) === null;
     setShowBeneficiarySave(completed);
   }, [
     sendIdentityTouched,
@@ -6033,11 +6098,10 @@ export function WalletApp({
     setSendIdentityTouched(true);
     setSendAmountTouched(true);
     const trimmedIdentity = sendIdentityValue.trim();
-    const identityError =
-      validateIdentityValue(sendIdentityType, trimmedIdentity) ??
-      (sendIdentityType === 'wallet' && trimmedIdentity === address
-        ? 'Choose a different recipient wallet address.'
-        : null);
+    const identityError = validateIdentityValue(
+      sendIdentityType,
+      trimmedIdentity,
+    );
     const amountError = sendAmountError(
       sendAmount,
       selectedSendBalance,
@@ -6120,10 +6184,6 @@ export function WalletApp({
     let identityValue = isWalletTransfer
       ? trimmedIdentity
       : normalizeIdentityValue(sendIdentityType, trimmedIdentity);
-    if (isWalletTransfer && identityValue === address) {
-      setSendState('');
-      return;
-    }
     if (!selectedSendBalance) {
       setSendState('');
       return;
@@ -6891,6 +6951,17 @@ export function WalletApp({
     : beneficiaries;
   let beneficiarySaveIdentity: BeneficiaryIdentity | null = null;
   const trimmedSendIdentityValue = sendIdentityValue.trim();
+  const sendRecipientIsSelf = isSelfRecipient(
+    sendIdentityType,
+    trimmedSendIdentityValue,
+    address,
+    linkedIdentities,
+  );
+  const selfRecipientWarning = sendRecipientIsSelf
+    ? isDirectWalletSend
+      ? "You're sending to your own wallet address. This will be a self-transfer."
+      : "You're sending to an identity linked to your account. This will be a self-payment."
+    : null;
   const recentRecipients = recentRecipientsFromActivity(
     activity,
     sentCredentials,
@@ -6906,8 +6977,7 @@ export function WalletApp({
       : [];
   if (
     trimmedSendIdentityValue &&
-    !validateIdentityValue(sendIdentityType, trimmedSendIdentityValue) &&
-    !(sendIdentityType === 'wallet' && trimmedSendIdentityValue === address)
+    !validateIdentityValue(sendIdentityType, trimmedSendIdentityValue)
   ) {
     let value =
       sendIdentityType === 'wallet'
@@ -7010,10 +7080,7 @@ export function WalletApp({
   );
   const maxSendDisabled = sending || applyingMax || !selectedSendBalance || maxSendableNetStroops <= 0n;
   const identityValidationError = sendIdentityTouched
-    ? (validateIdentityValue(sendIdentityType, sendIdentityValue) ??
-      (sendIdentityType === 'wallet' && sendIdentityValue.trim() === address
-        ? 'Choose a different recipient wallet address.'
-        : null))
+    ? validateIdentityValue(sendIdentityType, sendIdentityValue)
     : null;
   const sendAmountCheck = sendAmountError(
     sendAmount,
@@ -8414,7 +8481,11 @@ export function WalletApp({
                     ) : null}
                   </div>
                   <div className="recipient-input-wrap" ref={beneficiarySuggestionsRef}>
-                  <div className="amount-field recipient-field">
+                  <div
+                    className={`amount-field recipient-field${
+                      sendRecipientIsSelf ? ' is-self-recipient' : ''
+                    }`}
+                  >
                     <input
                       id="send-recipient"
                       value={sendIdentityValue}
@@ -8425,19 +8496,12 @@ export function WalletApp({
                         setSelectedBeneficiaryId(null);
                         setBeneficiaryName('');
                         if (sendState) setSendState('');
-                        const candidate = next.trim();
-                        const looksLikeWallet =
-                          candidate.startsWith('G') &&
-                          candidate.length >= 48 &&
-                          !candidate.includes('@');
-                        if (isValidStellarPublicKey(candidate) || looksLikeWallet) {
-                          setSendIdentityType('wallet');
-                          setIdentityMenuOpen(false);
-                        } else if (
-                          candidate.startsWith('+') &&
-                          /^\+[1-9]\d{0,14}$/.test(candidate)
-                        ) {
-                          setSendIdentityType('phone');
+                        const detected = detectSendIdentityType(
+                          next,
+                          sendIdentityType,
+                        );
+                        if (detected && detected !== sendIdentityType) {
+                          setSendIdentityType(detected);
                           setIdentityMenuOpen(false);
                         }
                       }}
@@ -8633,6 +8697,12 @@ export function WalletApp({
                     <p className="field-error" role="alert">
                       <StatusIcon status="error" />
                       <span>{identityValidationError}</span>
+                    </p>
+                  ) : null}
+                  {selfRecipientWarning ? (
+                    <p className="field-warning" role="status">
+                      <StatusIcon status="warning" />
+                      <span>{selfRecipientWarning}</span>
                     </p>
                   ) : null}
                   {!isDirectWalletSend && (recipientPreviewLoading || recipientPreview) ? (

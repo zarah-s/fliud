@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -129,6 +130,7 @@ func main() {
 		"loadMs": time.Since(start).Milliseconds(), "ccs": ccsSource,
 	})
 	log.Info().Int("constraints", ccs.GetNbConstraints()).Dur("load", time.Since(start)).Msg("sunspotd ready")
+	debug.FreeOSMemory()
 
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	var line bytes.Buffer
@@ -159,6 +161,9 @@ func main() {
 		}
 		resp := prove(program, ccs, pk, *work, req)
 		emit(resp)
+		// Proving allocates several gigabytes of short-lived data. Return it to the OS before the
+		// next request so a resident daemon does not accumulate proof heap over time.
+		debug.FreeOSMemory()
 	}
 }
 

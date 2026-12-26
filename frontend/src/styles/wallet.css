@@ -2532,11 +2532,13 @@ select:focus-visible {
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
-.amount-field.is-using-almost-all {
+.amount-field.is-using-almost-all,
+.amount-field.is-self-recipient {
   border-color: var(--send-almost-all-line);
 }
 
-.amount-field.is-using-almost-all:focus-within {
+.amount-field.is-using-almost-all:focus-within,
+.amount-field.is-self-recipient:focus-within {
   border-color: var(--send-almost-all-line);
   box-shadow: 0 0 0 3px var(--send-almost-all-ring);
 }

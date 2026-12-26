@@ -1721,7 +1721,7 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     "wallet api error",
     error instanceof Error ? error.message : "unknown",
   );
-  res.status(500).json({ error: "request failed" });
+  res.status(500).json({ error: "Something went wrong. Please try again." });
 });
 
 await initializeDatabase();

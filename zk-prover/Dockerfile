@@ -38,7 +38,7 @@ ENV CIRCUIT_JSON=/app/circuit/fliud_identity.json VK_PATH=/app/circuit/vk WORK_D
 # (the 2.8 GB proving key is fetched once onto the volume, under /app/data/sunspot, and re-checked
 # on every start) and SUNSPOT_VK_URL + SUNSPOT_VK_SHA256. The constraint system is compiled on the
 # first start and cached beside the key on the volume (377 MB). sunspotd then holds the key resident:
-# give the container about 8 GB of memory for proving.
+# proving needs several GB of headroom above that, so avoid a tight container memory limit.
 # Size the volume for the key, the cache, a re-fetch in progress and the outbox: 6 GB or more.
 EXPOSE 8787
 CMD ["node", "dist/server.js"]

@@ -40,14 +40,19 @@ let statusCache: { value: ProverStatus; expiresAt: number } | null = null;
 
 export async function getProverStatus(force = false): Promise<ProverStatus> {
   if (!proverConfigured) {
-    throw new Error("Proof service is not configured");
+    throw new Error("Claiming is temporarily unavailable. Please try again shortly.");
   }
   if (!force && statusCache && statusCache.expiresAt > Date.now()) {
     return statusCache.value;
   }
-  const response = await fetch(`${config.proverUrl}/healthz`, {
-    signal: AbortSignal.timeout(5000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${config.proverUrl}/healthz`, {
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    throw new Error("The proof service is temporarily unavailable. Please try again shortly.");
+  }
   const body = (await response.json().catch(() => null)) as {
     circuitVersion?: unknown;
     vkHash?: unknown;
@@ -58,13 +63,10 @@ export async function getProverStatus(force = false): Promise<ProverStatus> {
     typeof body.circuitVersion !== "number" ||
     typeof body.vkHash !== "string"
   ) {
-    if (!response.ok) {
-      throw new Error(`Proof service is unavailable (${response.status})`);
-    }
-    throw new Error("Proof service returned an invalid status");
+    throw new Error("The proof service is temporarily unavailable. Please try again shortly.");
   }
   if (!response.ok && response.status !== 503) {
-    throw new Error(`Proof service is unavailable (${response.status})`);
+    throw new Error("The proof service is temporarily unavailable. Please try again shortly.");
   }
   const value: ProverStatus = {
     ok: response.ok,
@@ -83,7 +85,7 @@ export async function requestAttestation(input: {
   wallet: string;
 }): Promise<Attestation> {
   if (!proverConfigured) {
-    throw new Error("Proof service is not configured");
+    throw new Error("Claiming is temporarily unavailable. Please try again shortly.");
   }
   let response: Response;
   try {
@@ -103,7 +105,7 @@ export async function requestAttestation(input: {
       signal: AbortSignal.timeout(120_000),
     });
   } catch {
-    throw new Error("Proof service could not be reached");
+    throw new Error("The proof service could not be reached. Please try again shortly.");
   }
   const body = (await response.json().catch(() => null)) as
     | (Partial<Attestation> & { error?: string })
@@ -118,7 +120,7 @@ export async function requestAttestation(input: {
           "Your Privy session did not contain the linked account needed for this proof.",
       );
     }
-    throw new Error("Proof generation failed");
+    throw new Error("The claim proof could not be generated right now. Please try again shortly.");
   }
   if (
     !body ||
@@ -132,7 +134,7 @@ export async function requestAttestation(input: {
     (body.wallet !== null && typeof body.wallet !== "string") ||
     (body.vkHash !== undefined && typeof body.vkHash !== "string")
   ) {
-    throw new Error("Proof service returned an invalid response");
+    throw new Error("The claim proof could not be generated right now. Please try again shortly.");
   }
   return body as Attestation;
 }
