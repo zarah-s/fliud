@@ -2,6 +2,7 @@
   "name": "@fliud/zk-prover",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Fliud attestation service: builds the witness, solves the circuit and proves it",
   "type": "module",
   "main": "./dist/index.js",
