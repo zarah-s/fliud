@@ -3,21 +3,13 @@ import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { PrivyProvider } from '@privy-io/react-auth';
 import { WalletApp } from './WalletApp';
-import { consumeOAuthHistoryReturn } from './lib/oauthHistory';
 import './styles/wallet.css';
 
-consumeOAuthHistoryReturn();
 try {
   window.localStorage.removeItem('fliud-biometric-unlock-v1');
 } catch {
   // Storage can be unavailable in restricted browser contexts.
 }
-window.addEventListener('pageshow', (event) => {
-  // bfcache can restore the pre-login document without rerunning React.
-  if (event.persisted && consumeOAuthHistoryReturn()) {
-    window.location.reload();
-  }
-});
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {

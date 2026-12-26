@@ -42,11 +42,6 @@ import {
 } from './lib/paymentLinks';
 import type { ParsedLaunchLink, ParsedPaymentLink } from './lib/paymentLinks';
 import {
-  cleanupOAuthHistory,
-  clearOAuthHistoryMarkers,
-  markOAuthHistoryBaseline,
-} from './lib/oauthHistory';
-import {
   IDENTITY_TYPES,
   displayIdentityValue,
   identityHashHex,
@@ -3797,7 +3792,6 @@ export function WalletApp({
     signingOutRef.current = true;
     setIdleLocked(false);
     setSigningOut(true);
-    clearOAuthHistoryMarkers();
     clearPendingPaymentLink();
     clearWalletCache();
     setSection('home');
@@ -3823,7 +3817,6 @@ export function WalletApp({
     if (loginLockRef.current || privyModalOpenRef.current) return;
     loginLockRef.current = true;
     setLoginStarting(true);
-    markOAuthHistoryBaseline();
     setIdleLocked(false);
     try {
       Promise.resolve(login()).catch((error: unknown) => {
@@ -4302,11 +4295,6 @@ export function WalletApp({
     loginLockRef.current = false;
     setLoginStarting(false);
   }, [privyModalOpen]);
-
-  useEffect(() => {
-    if (!ready || !authenticated) return;
-    cleanupOAuthHistory();
-  }, [ready, authenticated]);
 
   useEffect(
     () => () => {
