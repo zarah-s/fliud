@@ -11,7 +11,7 @@
 # with its linked Stellar wallet.
 #
 # Usage:
-#   sunspot-prove.sh sandbox --prover-toml /tmp/Prover.toml --name my-proof
+#   sunspot-prove.sh sandbox [--name NAME] [--jwt FILE --pubkey FILE --type TYPE --value VALUE [--wallet G...]]
 #   sunspot-prove.sh sandbox          # sample-token demo (needs test/fixtures)
 
 set -euo pipefail

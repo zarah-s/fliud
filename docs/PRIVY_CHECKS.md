@@ -29,6 +29,7 @@ Store the token in a local shell variable (do not echo it):
 
 ```sh
 read -s PRIVY_JWT
+export PRIVY_JWT
 echo
 ```
 
@@ -80,14 +81,16 @@ The token's `kid` must correspond to a P-256 (`EC`, `P-256`) key.
 
 ## 4) Verify the ES256 signature against JWKS
 
-This verifies the token signature locally using Node's `crypto` (no secret is printed):
+Fetch the app's JWKS into a shell variable for this and the next step, then verify the ES256 signature locally using Node's `crypto` (no secret is printed):
 
 ```sh
+export PRIVY_JWKS_JSON="$(curl -sS "https://auth.privy.io/api/v1/apps/<APP_ID>/jwks.json")"
+
 node --input-type=module -e '
 import { createPublicKey, verify } from "node:crypto";
 
 const jwt = process.env.PRIVY_JWT;
-const jwks = JSON.parse(process.env.PRIVY_JWKS_JSON); // export PRIVY_JWKS_JSON="$(curl -sS .../jwks.json)"
+const jwks = JSON.parse(process.env.PRIVY_JWKS_JSON);
 const [h, p, s] = jwt.split(".");
 const header = JSON.parse(Buffer.from(h, "base64url").toString("utf8"));
 if (header.alg !== "ES256") throw new Error(`unexpected alg: ${header.alg}`);
@@ -115,13 +118,13 @@ signature: OK
 
 ## 5) Derive the on-chain allowed signer key (raw P-256 x||y)
 
-The Fliud verifier expects the Privy signer public key as raw uncompressed P-256 bytes without the `0x04` prefix: `x || y` (64 bytes).
+The Fliud router's signer-key allowlist expects the Privy signer public key as raw uncompressed P-256 bytes without the `0x04` prefix: `x || y` (64 bytes). Set `export PRIVY_KID=<kid>` first to select a specific key; otherwise the first P-256 key is used.
 
 ```sh
 node --input-type=module -e '
 import { createPublicKey } from "node:crypto";
 const jwks = JSON.parse(process.env.PRIVY_JWKS_JSON);
-const kid = process.env.PRIVY_KID; // optional: select a specific key
+const kid = process.env.PRIVY_KID;
 const jwk = kid ? jwks.keys.find((k) => k.kid === kid) : jwks.keys.find((k) => k.kty === "EC" && k.crv === "P-256");
 if (!jwk) throw new Error("no matching P-256 key");
 const key = createPublicKey({ key: jwk, format: "jwk" });
@@ -143,7 +146,7 @@ Check:
 
 - `signerKeyBytes` is `64`.
 - `signerKeyHex` is 128 hex chars (64 bytes) and equals `xHex || yHex`.
-- This is the key configured as an allowed signer in the Fliud verifier contract configuration for the target environment.
+- This is the key registered in the Fliud router's signer-key allowlist for the target verifier (`router.set_signer_key(verifier, signerKeyBytes, true)`).
 
 ## 6) Prover/runtime checks
 
@@ -153,4 +156,4 @@ grep -E '^(PRIVY_JWKS_URL|PRIVY_PUBLIC_KEY_PEM_FILE|CIRCUIT_JSON|SUNSPOT_ACIR_PA
 yarn test
 ```
 
-The prover must trust the same Privy app keys as the on-chain verifier configuration. A token signed by a key not in `PRIVY_JWKS_URL` (or not configured as an allowed on-chain signer) must be rejected.
+The prover must trust the same Privy app keys as the on-chain router signer-key allowlist. A token signed by a key not in `PRIVY_JWKS_URL` (or not configured as an allowed signer on the router for that verifier) must be rejected.

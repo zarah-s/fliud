@@ -39,7 +39,7 @@ generation and contract details stay behind the scenes.
 - Header: Fliud mark, active network, and compact account/avatar control.
 - Desktop: quiet side navigation. Mobile: fixed floating bottom navigation with custom icons and an
   Inbox badge.
-- Main app routes: **Home**, **Portfolio**, **Inbox**, **Send**, **Receive**, **Swap**, and
+- Main app routes: **Home**, **Transactions**, **Inbox**, **Send**, **Receive**, **Swap**, and
   **Profile**. Swap appears in desktop navigation but is disabled; mobile navigation shows the six
   active destinations.
 - Start with a Privy sign-in screen if unauthenticated. Do not show the wallet shell or manual forms
@@ -64,13 +64,12 @@ generation and contract details stay behind the scenes.
 - Primary actions: **Send**, **Receive**, and **Swap** (disabled with a concise "Coming soon"
   state). An eye control toggles a persisted privacy mode that masks amounts across the app.
 - Show a short recent-activity list with links into the relevant Inbox or transaction detail.
-- Show callouts when sent payments pass their refund window unclaimed (shortcut to Portfolio's
-  **Refundable** filter) and separately when received payments pass their window unclaimed
+- Show callouts when sent payments pass their refund window unclaimed (shortcut to Transactions **Refundable** filter) and separately when received payments pass their window unclaimed
   (shortcut to Inbox's **Window ended** filter).
 - Refresh balances after a successful claim, send, refund, trustline update, or relevant
   account/network event.
 
-### Portfolio
+### Transactions
 
 - Unified sent, received, and claimed activity grouped by day, with direction, asset, and date
   filters, searchable detail expansion, refund status, and receipt/share actions.
@@ -112,6 +111,11 @@ Privy session.
 
 - Recipient field accepts a supported identity type and value: email, phone, social handle, or wallet
   address (`G...`).
+- The recipient field auto-detects raw wallet `G...` addresses (Wallet), international phone
+  numbers (Phone), and email addresses (Email). If the recipient matches the signed-in wallet or a
+  linked identity, the UI shows a warning and skips recipient preview and confirmation; other
+  social identities use the BFF preview, and warning previews require local **Confirm recipient**
+  approval unless saved as a beneficiary.
 - **Upload payment QR** sits at the top of Send. It reads a Fliud payment QR image, validates its
   parameters, and prefills Send; invalid or unavailable values remain editable with an explanation.
   Receive QR codes encode versioned payment links (`?v=1&pay=1&...`) that open the browser, navigate
@@ -122,8 +126,9 @@ Privy session.
 - Claim/refund window is selectable under a collapsed **Advanced** panel: presets from 1 to 30 days,
   defaulting to 7 days. Explain that an unclaimed payment can be refunded after that window, minus
   the protocol fee; the window is not an independent claim cutoff.
-- Sending requires a deliberate 2-second press-and-hold. Senders use their own wallet authorization.
-  Never collect sender seed phrases or secret keys.
+- Sending requires a deliberate 2-second press-and-hold, with subtle haptic start/completion pulses
+  on devices that support the Web Vibration API (suppressed when reduced motion is preferred).
+  Senders use their own wallet authorization. Never collect sender seed phrases or secret keys.
 - Direct wallet-address sends bypass the vault and policy, settle immediately, and show no protocol
   fee; network base fees still apply.
 - Saved beneficiaries and recent recipients are stored locally per wallet/network and prefill the
@@ -165,8 +170,7 @@ Privy session.
    product). Passkey/biometric prompts are owned by Privy's modal; Fliud does not keep a separate
    biometric credential store.
 2. The frontend obtains the Privy user session through the official Privy SDK; no custom JWT input is
-   exposed. After an OAuth redirect, the frontend trims the extra provider history entries so the
-   browser Back button does not reopen the Privy sign-in page.
+   exposed.
 3. Ensure the user's Privy embedded wallet exists and is associated with that Privy account.
    Display its public address.
 4. Read wallet balances from the wallet API, which reads live account data. Never block wallet
@@ -292,7 +296,7 @@ is not guaranteed forever.
 ### Refund
 
 - After the refund window ends unclaimed, the sender (or designated refunder) opens the payment from
-  Home/Portfolio and requests a refund. `POST /api/refunds/prepare` performs an authenticated,
+  Home/Transactions and requests a refund. `POST /api/refunds/prepare` performs an authenticated,
   rate-limited, read-only check that the signed-in wallet is the refund recipient, the deposit is
   unconsumed, and the window has ended.
 - The frontend simulates and submits `refund(id)` to the deposit's vault and signs through Privy.
@@ -452,7 +456,7 @@ Implemented:
 - Frontend provides Privy sign-in including passkeys/biometrics via the Privy modal, automatic
   embedded wallet provisioning, testnet Friendbot activation with a ready dialog, mainnet funding
   dialog, automatic USDC/USDT trustlines, idle auto-lock, Home balances with USD pricing and token
-  rows, Portfolio with CSV/PDF statements, Send with QR upload and payment-link prefill, Inbox with
+  rows, Transactions with CSV/PDF statements, Send with QR upload and payment-link prefill, Inbox with
   Claim/Claim all, refund flows, Receive QR/share flows, Profile, light/dark, and a static app-shell
   PWA.
 - Wallet backend authenticates Privy identity tokens, keeps the prover bearer secret server-side,

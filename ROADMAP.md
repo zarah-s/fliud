@@ -43,23 +43,27 @@ Production-standard Fliud wallet with zero-knowledge identity claims on Stellar/
 - [x] Test against real Privy app JWKS and identity token
 
 ## Phase 5 - Wallet BFF, Inbox & Claim UX
-- [x] Replace developer console with Privy sign-in, automatic embedded wallet provisioning, monochrome wallet UI (Home/Portfolio/Inbox/Send/Receive/Profile), USD portfolio pricing, token balances, and PWA shell
+- [x] Replace developer console with Privy sign-in, automatic embedded wallet provisioning, monochrome wallet UI (Home/Transactions/Inbox/Send/Receive/Profile), USD pricing, token balances, and PWA shell
 - [x] Build wallet BFF (`backend/`) with Privy session auth, server-side prover calls, proof cache, rate limiting, and cache invalidation on identity/wallet changes and signer revocation
 - [x] Lazy proof warm-up only for identities with claimable deposits, with in-flight dedupe and failure cooldown
 - [x] Build router event indexer and authenticated Inbox API with on-chain reconciliation and token metadata cache
 - [x] Implement end-to-end Claim UX using owner cache or proof payload, Privy transaction signing, and balance/inbox refresh
 - [x] Remove browser-side prover token path; keep prover bearer secret server-side
 - [x] Verify backend/frontend `typecheck` and `build` pass cleanly
-- [x] Add passkey/biometric login through Privy's modal, remove custom biometric UI, add configurable idle auto-lock, and clean OAuth history so Back does not reopen Privy sign-in
+- [x] Add passkey/biometric login through Privy's modal, remove custom biometric UI, and add configurable idle auto-lock
 - [x] Add automatic trustlines (USDC on testnet; USDC and USDT on mainnet via the USDT0 asset) with configurable `VITE_AUTO_TRUST_ASSETS` and reserve guidance
-- [x] Add testnet auto-activation ready dialog and mainnet funding dialog with address copy, 2 XLM guidance, and balance check
+- [x] Add testnet auto-activation ready dialog and mainnet funding dialog with automatic activation polling, address copy, 2 XLM guidance, balance check, and action gating
 - [x] Add QR upload in Send, compact two-card Receive QR/share flow, versioned payment links with instant Send navigation and prefill, refundable callouts for sender and receiver, Claim all fee-recipient preflight, and mobile fixed bottom nav/layout fixes
+- [x] Add GitHub and Discord recipient previews, local recipient confirmation for unsupported or warning recipients, saved beneficiaries, and self-recipient handling
+- [x] Auto-detect wallet, phone, and email recipients, and add subtle start/completion haptics on hold-to-send
+- [x] Rename Portfolio to Transactions, add server-paginated Inbox and paginated activity, and add receipt sharing plus CSV/PDF statements
 
 ## Phase 6 - Testnet Deploy & Production Readiness
 - [x] Add `docs/DEPLOY.md` and update `stellar/README.md` / `zk-prover/README.md` version docs
 - [x] Deploy shared contracts and all 13 identity vaults to Stellar testnet using account alias `alice`; record in `deployments/testnet.json`
 - [x] Register active Privy P-256 signer keys on testnet router
 - [x] Verify live testnet fund -> prove -> claim -> refund flow
+- [x] Cross-check documentation, environment examples, and build/test commands against current code and scripts
 - [ ] (Pre-mainnet) Run multi-party phase-2 trusted setup ceremony for production Groth16 keys and record production circuit version
 - [x] (Testnet) Redeployed router and all 13 vaults for the v5 circuit and fee-retaining refund semantics; vaults bind their router immutably, and existing deposits do not migrate automatically
 - [ ] (Pre-mainnet) Optional governance hardening: two-step authority transfer, timelocked verifier/policy/signer changes, alpha attestation gate, screening constraints

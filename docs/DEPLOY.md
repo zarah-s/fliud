@@ -130,8 +130,13 @@ Copy `backend/.env.example` to `backend/.env` and set:
 - `TRUST_PROXY` — Express trust-proxy setting used by rate limiting behind Cloudflare Tunnel or a
   reverse proxy. Set the hop count (usually `1`) so clients are limited by real IP, not the proxy IP.
 - `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX` — general per-IP API limit (default 60 seconds, 240
-  requests); `RECIPIENT_PREVIEW_RATE_LIMIT_MAX` and `CLAIM_PREPARE_RATE_LIMIT_MAX` separately cap
-  GitHub recipient lookups and claim preparation (default 30 per window each).
+  requests); `RECIPIENT_PREVIEW_RATE_LIMIT_MAX` separately caps recipient preview lookups (GitHub
+  and Discord) and `CLAIM_PREPARE_RATE_LIMIT_MAX` caps claim and refund preparation (default 30 per
+  window each).
+- `COINGECKO_API_URL` — optional override for the CoinGecko-compatible price API used by
+  `/api/balances`.
+- `GITHUB_TOKEN` — optional bearer token for GitHub recipient preview lookups, raising GitHub's
+  unauthenticated API rate limit.
 - `CLOUDFLARE_TUNNEL_TOKEN` — optional, for the `tunnel` compose profile.
 
 The API applies Helmet security headers, an explicit CORS allowlist, `no-store` caching headers,
@@ -168,6 +173,7 @@ VITE_PRIVY_APP_ID=<Privy app ID>
 VITE_STELLAR_NETWORK=testnet
 VITE_RPC_URL=https://soroban-testnet.stellar.org
 VITE_HORIZON_URL=https://horizon-testnet.stellar.org   # optional; default depends on VITE_STELLAR_NETWORK
+VITE_NETWORK_PASSPHRASE=   # optional; default depends on VITE_STELLAR_NETWORK
 VITE_VAULT_ID=<fallback vault C...>
 VITE_VAULT_EMAIL_ID=<email vault C...>   # one VITE_VAULT_<TYPE>_ID per deployed type
 VITE_ROUTER_ID=<router C...>
@@ -240,11 +246,11 @@ proof; the UI displays `#0` handles without the suffix while preserving nonzero 
    action, closes once active, then adds the USDC and USDT (USDT0) trustlines automatically. The
    operator does not fund mainnet wallets.
 3. **Balances and pricing:** Home loads `/api/balances`, which returns all Stellar account balances
-   (XLM and issued assets) plus cached CoinGecko USD quotes and a portfolio `totalUsd`. Unpriced
+   (XLM and issued assets) plus cached CoinGecko USD quotes and an aggregate `totalUsd`. Unpriced
    assets still appear with their token amount and show no USD value. `COINGECKO_API_URL` can
    override the CoinGecko-compatible price endpoint.
-4. **Pay:** in Send, upload a Fliud payment QR image to prefill recipient, amount, and token, or enter a recipient in the unified recipient field. A raw wallet `G...` address auto-selects Wallet and submits a free classic Horizon payment directly to that account; other identity values are validated by type and fund a deposit in the matching vault (`fund(...)`). For identity sends, the protocol fee is added on top so the recipient receives the exact entered amount. The claim window is under the collapsed **Advanced** toggle (default 7 days, 1–30 days). Payment links navigated from QR codes open Send immediately when authenticated and prefill after sign-in. For GitHub recipients, `GET /api/recipients/preview` returns the public GitHub profile (name, avatar, bio, profile link) when available; Discord usernames are resolved against the linked-handle directory (blocking ambiguous discriminators); other identity types return an explicit unsupported note because they have no unauthenticated public lookup. The router emits `deposit_created`; note the deposit ID or wait for the indexer. Direct wallet transfers are merged into Portfolio/activity from Horizon. The BFF's `HORIZON_URL` must point at the matching network's Horizon for direct transfers to appear.
-5. **Inbox:** open the Inbox. The indexer reconciles router events; `/api/inbox` lazily warms proofs only for identities linked to the signed-in user that have claimable deposits. Payments show the matching linked credential when available. Claimed deposits persist the claim transaction hash and ledger close time from `deposit_settled`, and `/api/activity` emits a separate `kind: "claim"` received row so claims appear in Recent activity and Portfolio after indexer catch-up (the UI also inserts an optimistic claim row).
+4. **Pay:** in Send, upload a Fliud payment QR image to prefill recipient, amount, and token, or enter a recipient in the unified recipient field. The field auto-detects a raw wallet `G...` address (Wallet), an international phone number (Phone), and an email address (Email); if the recipient matches the signed-in wallet or a linked identity, it shows a warning and skips recipient preview and confirmation. A raw wallet `G...` address submits a free classic Horizon payment directly to that account; other identity values are validated by type and fund a deposit in the matching vault (`fund(...)`). For identity sends, the protocol fee is added on top so the recipient receives the exact entered amount. The claim window is under the collapsed **Advanced** toggle (default 7 days, 1–30 days). Payment links navigated from QR codes open Send immediately when authenticated and prefill after sign-in. For GitHub recipients, `GET /api/recipients/preview` returns the public GitHub profile (name, avatar, bio, profile link) when available; Discord usernames are resolved against the linked-handle directory (blocking ambiguous discriminators); other identity types return an explicit unsupported note because they have no unauthenticated public lookup, and warning previews require local Confirm recipient approval unless the recipient is a saved beneficiary. The router emits `deposit_created`; note the deposit ID or wait for the indexer. Direct wallet transfers are merged into Transactions/activity from Horizon. The BFF's `HORIZON_URL` must point at the matching network's Horizon for direct transfers to appear.
+5. **Inbox:** open the Inbox. The indexer reconciles router events; `/api/inbox` lazily warms proofs only for identities linked to the signed-in user that have claimable deposits. Payments show the matching linked credential when available. Claimed deposits persist the claim transaction hash and ledger close time from `deposit_settled`, and `/api/activity` emits a separate `kind: "claim"` received row so claims appear in Recent activity and Transactions after indexer catch-up (the UI also inserts an optimistic claim row).
 6. **Claim:** prepare the claim through the BFF (`POST /api/claims/prepare`). The BFF returns the
    owner wallet and either `proofSource: "owner_cache"` (fresh, revision-matching cache) or a
    `proofPayload` (752 bytes: 388-byte Groth16 proof + 364-byte public witness). The frontend

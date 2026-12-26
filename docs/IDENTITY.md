@@ -2,7 +2,7 @@
 
 Fliud uses a Privy identity token as the attested credential in the copied circuit/prover. The user signs in with a linked account; the prover verifies the Privy ES256 signature, builds a witness from the token, and generates a proof over the linked account value and linked wallet.
 
-Privy app configuration is required. The app issues the identity token and exposes the public key through JWKS. The verifier trusts only signer keys accepted in the contract/verifier config.
+Privy app configuration is required. The app issues the identity token and exposes the public key through JWKS. The router stores each verifier's allowed signer keys via `set_signer_key`; a proof is accepted only when its signer key is in that allowlist.
 
 ## Linked account mapping
 

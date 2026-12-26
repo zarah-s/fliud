@@ -47,10 +47,10 @@ stellar contract invoke \
   --id <alias> \
   --network testnet \
   --source-account <identity> \
-  -- hello --to world
+  -- -h
 ```
 
-The contracts expose the Fliud router, vault, policy, and verifier interfaces. `stellar contract invoke --id <id> -- -h` prints the generated CLI for the deployed contract.
+The contracts expose the Fliud router, vault, policy, batch, and verifier interfaces. `stellar contract invoke --id <id> -- -h` prints the generated CLI for the deployed contract.
 
 ## Further reading
 
