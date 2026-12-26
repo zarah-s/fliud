@@ -83,7 +83,7 @@ export const config = {
     .trim()
     .replace(/\/$/, ""),
   proverAuthToken: (process.env.PROVER_AUTH_TOKEN ?? "").trim(),
-  // Must match `MAX_PROOF_AGE_SECS` in stellar/crates/handlepay-types/src/lib.rs.
+  // Must match `MAX_PROOF_AGE_SECS` in stellar/crates/fliud-types/src/lib.rs.
   proofTtlSeconds: Number(process.env.PROOF_TTL_SECONDS ?? 7 * 24 * 60 * 60),
   futureSlackSeconds: Number(process.env.PROOF_FUTURE_SLACK_SECONDS ?? 300),
   indexerPollMs: Number(process.env.INDEXER_POLL_MS ?? 5000),

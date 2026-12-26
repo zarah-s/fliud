@@ -6,12 +6,32 @@ export type UsdQuote = {
   change24h: number | null;
 };
 
+export type UsdQuoteResolution = {
+  quote: UsdQuote | null;
+  stale: boolean;
+  retryAfterMs: number | null;
+};
+
+type QuoteCacheEntry = {
+  quote: UsdQuote | null;
+  fetchedAt: number;
+  stale: boolean;
+  failures: number;
+};
+
 const CACHE_TTL_MS = 60_000;
+const RETRY_BASE_MS = 8_000;
+const RETRY_MAX_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 4_000;
-const quoteCache = new Map<
+const quoteCache = new Map<string, QuoteCacheEntry>();
+const inFlightRequests = new Map<
   string,
-  { quote: UsdQuote | null; fetchedAt: number }
+  Promise<Record<string, unknown> | null>
 >();
+
+function retryDelayMs(failures: number): number {
+  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -68,34 +88,61 @@ export function usdPriceKey(
   }
 }
 
-async function requestQuoteMap(
+function requestQuoteMap(
   url: string,
 ): Promise<Record<string, unknown> | null> {
-  try {
-    const response = await fetch(url, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-    const body: unknown = await response.json();
-    return isRecord(body) ? body : null;
-  } catch {
-    return null;
+  const existing = inFlightRequests.get(url);
+  if (existing) return existing;
+  const request = (async () => {
+    try {
+      const response = await fetch(url, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) return null;
+      const body: unknown = await response.json();
+      return isRecord(body) ? body : null;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    inFlightRequests.delete(url);
+  });
+  inFlightRequests.set(url, request);
+  return request;
+}
+
+function cachedResolution(
+  entry: QuoteCacheEntry,
+  now: number,
+): UsdQuoteResolution | null {
+  const elapsed = now - entry.fetchedAt;
+  if (entry.failures > 0) {
+    const cooldown = retryDelayMs(entry.failures);
+    if (elapsed >= cooldown) return null;
+    return {
+      quote: entry.quote,
+      stale: entry.stale,
+      retryAfterMs: cooldown - elapsed,
+    };
   }
+  if (elapsed >= CACHE_TTL_MS) return null;
+  return { quote: entry.quote, stale: entry.stale, retryAfterMs: null };
 }
 
 export async function getUsdQuotes(
   keys: string[],
-): Promise<Map<string, UsdQuote | null>> {
+): Promise<Map<string, UsdQuoteResolution>> {
   const unique = Array.from(new Set(keys.filter(Boolean)));
-  const result = new Map<string, UsdQuote | null>();
+  const result = new Map<string, UsdQuoteResolution>();
   const missing: string[] = [];
   const now = Date.now();
 
   for (const key of unique) {
     const cached = quoteCache.get(key);
-    if (cached && now - cached.fetchedAt < CACHE_TTL_MS) {
-      result.set(key, cached.quote);
+    const resolution = cached ? cachedResolution(cached, now) : null;
+    if (resolution) {
+      result.set(key, resolution);
     } else {
       missing.push(key);
     }
@@ -129,15 +176,61 @@ export async function getUsdQuotes(
     }
   }
 
+  const completedAt = Date.now();
   for (const key of missing) {
-    let quote: UsdQuote | null = null;
+    const previous = quoteCache.get(key);
+    const previousQuote = previous?.quote ?? null;
+    const providerErrored = key.startsWith("id:")
+      ? !simplePrices
+      : !tokenPrices;
+    let fresh: UsdQuote | null = null;
     if (key.startsWith("id:")) {
-      quote = simplePrices ? parseQuote(simplePrices[key.slice(3)]) : null;
+      fresh = simplePrices ? parseQuote(simplePrices[key.slice(3)]) : null;
     } else if (key.startsWith("contract:")) {
-      quote = tokenQuotes.get(key.slice(9).toUpperCase()) ?? null;
+      fresh = tokenQuotes.get(key.slice(9).toUpperCase()) ?? null;
     }
-    result.set(key, quote);
-    quoteCache.set(key, { quote, fetchedAt: Date.now() });
+
+    if (fresh) {
+      const entry: QuoteCacheEntry = {
+        quote: fresh,
+        fetchedAt: completedAt,
+        stale: false,
+        failures: 0,
+      };
+      quoteCache.set(key, entry);
+      result.set(key, { quote: fresh, stale: false, retryAfterMs: null });
+      continue;
+    }
+
+    if (providerErrored) {
+      const failures = (previous?.failures ?? 0) + 1;
+      const entry: QuoteCacheEntry = {
+        quote: previousQuote,
+        fetchedAt: completedAt,
+        stale: previousQuote !== null,
+        failures,
+      };
+      quoteCache.set(key, entry);
+      result.set(key, {
+        quote: previousQuote,
+        stale: entry.stale,
+        retryAfterMs: retryDelayMs(failures),
+      });
+      continue;
+    }
+
+    const entry: QuoteCacheEntry = {
+      quote: previousQuote,
+      fetchedAt: completedAt,
+      stale: previousQuote !== null,
+      failures: 0,
+    };
+    quoteCache.set(key, entry);
+    result.set(key, {
+      quote: previousQuote,
+      stale: entry.stale,
+      retryAfterMs: null,
+    });
   }
 
   return result;
