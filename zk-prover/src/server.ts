@@ -18,5 +18,5 @@ try {
   console.error(`startup failed: ${(e as Error).message}`);
   process.exit(1);
 }
-const server = app.listen(port, () => console.log(`handlepay prover listening on :${port} (max ${cfg.maxConcurrency} concurrent proves)`));
+const server = app.listen(port, () => console.log(`fliud prover listening on :${port} (max ${cfg.maxConcurrency} concurrent proves)`));
 server.requestTimeout = 300_000; // a queued prove can wait a while

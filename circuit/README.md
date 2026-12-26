@@ -1,4 +1,4 @@
-# circuit — `handlepay_identity`
+# circuit — `fliud_identity`
 
 Noir circuit proving that a [Privy identity token](https://docs.privy.io) contains a linked account
 (email, GitHub handle, wallet, …) whose value hashes to a public commitment, without revealing the
@@ -17,7 +17,7 @@ The Sunspot path compiles the same source with `nargo 1.0.0-beta.22`, the releas
 
 `test/fixtures/sample_token.jwt` is an expired ES256 token built from `sample_payload.json` with the
 throwaway `test_es256_private.pem` key; `test_es256_public.pem` is its matching public key. The
-payload contains a linked email and three Stellar `G...` wallet accounts. Use a real Privy token
+payload contains a linked email and three wallet accounts (`G...`). Use a real Privy token
 and the app's matching JWKS key for anything other than local tests.
 
 Regenerate the witness inputs with:
@@ -34,8 +34,8 @@ objects must sit inside the same signed `linked_accounts` string, so the proof s
 and wallet W belong to the same Privy user". `wallet_hash` uses the identity-hash formula with type
 12, and is zero when unused.
 
-The linked wallet address must be a valid Stellar public strkey (`G` plus 55 RFC 4648 base32
-characters with a valid CRC16-XModem checksum). On Stellar the public `wallet` field is forced to
+The linked wallet address must be a valid public `G...` address (`G` plus 55 RFC 4648 base32
+characters with a valid CRC16-XModem checksum). The public `wallet` field is forced to
 zero, and `wallet_hash` alone binds the destination.
 
 ## What is proven
@@ -53,7 +53,7 @@ Given a JWT signing input `base64url(header) "." base64url(payload)`:
    `\"type\":\"<type>\"` and `\"<key>\":\"<value>\"`, where `<type>`/`<key>` are fixed by
    `identity_type` (see the table in [`src/identity.nr`](src/identity.nr)).
 
-4. `identity_hash = sha256("handlepay.identity.v1" || identity_type_byte || normalize(value))`, where
+4. `identity_hash = sha256("fliud.identity.v1" || identity_type_byte || normalize(value))`, where
    `normalize` is ASCII lowercase for every type except `phone` and `wallet` (Stellar strkeys are
    left as-is). Changing the prefix requires a new circuit version and regenerated keys.
 
@@ -66,7 +66,7 @@ another claim. Nested braces are rejected so type and value must come from the s
 | Name                                                                                              | Kind                 | Meaning                                                                             |
 | ------------------------------------------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------- |
 | `identity_type`                                                                                   | public input (u8)    | Id from `identity.nr`.                                                              |
-| `wallet`                                                                                          | public input (Field) | Reserved on Stellar: forced to zero; `wallet_hash` binds the linked Stellar wallet. |
+| `wallet`                                                                                          | public input (Field) | Reserved: forced to zero; `wallet_hash` binds the linked wallet.                     |
 | `signature`                                                                                       | private              | ES256 `r ‖ s` from the token, normalised to low-s.                                  |
 | `signer_x`, `signer_y`                                                                            | private              | P-256 public key coordinates the token was signed with.                             |
 | `signer_x_hi/lo`, `signer_y_hi/lo`                                                                | public output        | Those coordinates, each split into two 128-bit halves.                              |
@@ -96,11 +96,11 @@ nargo test
 sh test/e2e.sh
 sh test/adversarial.sh
 
-python3 scripts/gen_prover.py --jwt "$PRIVY_ID_TOKEN" --pubkey privy_verification_key.pem --type email --value you@example.com --wallet GYourLinkedStellarWallet
+python3 scripts/gen_prover.py --jwt "$PRIVY_ID_TOKEN" --pubkey privy_verification_key.pem --type email --value you@example.com --wallet GYourLinkedWalletAddress
 nargo execute witness
 ```
 
-For the Stellar proof path:
+For the Soroban proof path:
 
 ```sh
 source ../.tools/env.sh

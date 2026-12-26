@@ -22,10 +22,10 @@ case "$ENVIRONMENT" in sandbox|production) ;; *) usage ;; esac
 shift
 
 CIRCUIT=$(cd "$(dirname "$0")/.." && pwd)
-NAME=handlepay_identity
+NAME=fliud_identity
 OUT=$CIRCUIT/target/sunspot
 ENV_OUT=$OUT/$ENVIRONMENT
-STAGE=${HANDLEPAY_TOOLS_DIR:-$CIRCUIT/../.tools}/stage/$NAME
+STAGE=${FLIUD_TOOLS_DIR:-$CIRCUIT/../.tools}/stage/$NAME
 PROOF_NAME=sample-proof
 JWT_FILE=$CIRCUIT/test/fixtures/sample_token.jwt
 PUBKEY=$CIRCUIT/test/fixtures/test_es256_public.pem
@@ -62,9 +62,9 @@ echo "$gen_out" | grep -E "identity_hash |wallet_hash |iat " || true
 identity_hash=$(echo "$gen_out" | sed -n 's/^ *identity_hash *= *//p' | head -1)
 wallet_hash=$(echo "$gen_out" | sed -n 's/^ *wallet_hash *= *//p' | head -1)
 iat=$(echo "$gen_out" | sed -n 's/^ *iat *= *//p' | head -1)
-NOIR_JS="${NOIR_JS_ENTRY:-$CIRCUIT/../http-prover/node_modules/@noir-lang/noir_js}"
+NOIR_JS="${NOIR_JS_ENTRY:-$CIRCUIT/../zk-prover/node_modules/@noir-lang/noir_js}"
 if [ ! -e "$NOIR_JS" ]; then
-  echo "missing @noir-lang/noir_js at $NOIR_JS (set NOIR_JS_ENTRY or run yarn in http-prover)" >&2
+  echo "missing @noir-lang/noir_js at $NOIR_JS (set NOIR_JS_ENTRY or run yarn in zk-prover)" >&2
   exit 1
 fi
 node "$CIRCUIT/scripts/execute-witness.mjs" "$OUT/$NAME.json" "$STAGE/$prover.toml" "$PROOFS/$PROOF_NAME.witness.gz" "$NOIR_JS" >/dev/null
@@ -79,7 +79,7 @@ mv "$work/$PROOF_NAME.pw" "$PROOFS/$PROOF_NAME.pw"
 rm -rf "$work"
 "$SUNSPOT_BIN" verify "$ENV_OUT/$NAME.vk" "$PROOFS/$PROOF_NAME.proof" "$PROOFS/$PROOF_NAME.pw"
 
-# 3. The verifier call's inputs, as the HTTP prover's attestation carries them.
+# 3. The verifier call's inputs, as the ZK prover's attestation carries them.
 python3 - "$PROOFS/$PROOF_NAME" "$ENVIRONMENT" "$TYPE" "$WALLET" "$identity_hash" "$wallet_hash" "$iat" "$ENV_OUT/$NAME.vk" "$CIRCUIT/version.json" <<'EOF'
 import base64, hashlib, json, sys
 base, env, typ, wallet, identity_hash, wallet_hash, iat, vk, version_path = sys.argv[1:]

@@ -7,5 +7,5 @@ data
 *.tgz
 test
 # inflated at startup from the committed .gz files
-circuit/handlepay_identity.json
-circuit/handlepay_identity.sunspot.json
+circuit/fliud_identity.json
+circuit/fliud_identity.sunspot.json

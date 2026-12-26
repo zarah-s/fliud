@@ -3,5 +3,5 @@ dist/
 .env
 data/
 # Full builds; the stripped .gz next to them is what is committed
-circuit/handlepay_identity.json
-circuit/handlepay_identity.sunspot.json
+circuit/fliud_identity.json
+circuit/fliud_identity.sunspot.json

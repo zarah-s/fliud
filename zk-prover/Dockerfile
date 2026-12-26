@@ -30,8 +30,8 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY circuit ./circuit
 RUN yarn build
-ENV CIRCUIT_JSON=/app/circuit/handlepay_identity.json VK_PATH=/app/circuit/vk WORK_DIR=/dev/shm PORT=8787 DB_PATH=/app/data/prover.db \
-    SUNSPOT_ACIR_PATH=/app/circuit/handlepay_identity.sunspot.json
+ENV CIRCUIT_JSON=/app/circuit/fliud_identity.json VK_PATH=/app/circuit/vk WORK_DIR=/dev/shm PORT=8787 DB_PATH=/app/data/prover.db \
+    SUNSPOT_ACIR_PATH=/app/circuit/fliud_identity.sunspot.json
 # The outbox (undelivered callback jobs + their attestations) must outlive the container: mount a
 # persistent volume at /app/data (Railway: a Railway Volume; docker run: -v prover-data:/app/data).
 # Stellar proving is off until the environment names its keys: SUNSPOT_PK_URL + SUNSPOT_PK_SHA256

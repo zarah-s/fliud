@@ -1,8 +1,8 @@
 {
-  "name": "@handlepay/http-prover",
+  "name": "@fliud/zk-prover",
   "version": "0.1.0",
   "private": true,
-  "description": "HandlePay attestation service: builds the witness, solves the circuit and proves it",
+  "description": "Fliud attestation service: builds the witness, solves the circuit and proves it",
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {

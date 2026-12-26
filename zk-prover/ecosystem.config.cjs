@@ -3,7 +3,7 @@
 module.exports = {
   apps: [
     {
-      name: 'handlepay-prover',
+      name: 'fliud-prover',
       cwd: __dirname, // .env and ./circuit are resolved from here, wherever pm2 was invoked
       script: 'dist/server.js',
       // Run with the Node that evaluated this file (the shell's, >= 22.13), not whatever Node the

@@ -1,5 +1,5 @@
 // Structural parsing regression checks for the Stellar-only circuit, using only the public
-// throwaway fixture key. These decoys used to be accepted by earlier circuit versions; v4 checks
+// throwaway fixture key. These decoys used to be accepted by earlier circuit versions; v5 checks
 // top-level claim depth and direct array membership so they are rejected.
 // Run: node test/structure-audit.mjs
 import { createHash, createPrivateKey, sign } from "node:crypto";
@@ -23,7 +23,7 @@ const accounts = [
 ];
 const iat = 1788916490;
 const n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
-const work = mkdtempSync(join(tmpdir(), "handlepay-circuit-structure-"));
+const work = mkdtempSync(join(tmpdir(), "fliud-circuit-structure-"));
 
 function token(raw) {
   const payload = Buffer.from(raw);
@@ -111,7 +111,7 @@ function run(name, tomlPath, accepted) {
     const hash = createHash("sha256")
       .update(
         Buffer.concat([
-          Buffer.from("handlepay.identity.v1"),
+          Buffer.from("fliud.identity.v1"),
           Buffer.from([0]),
           Buffer.from(victim),
         ]),

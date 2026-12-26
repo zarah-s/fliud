@@ -14,7 +14,7 @@ NODE = os.environ.get("NODE", "node")
 
 EMAIL = "Dummy.User@Example.com"  # mixed case: every source must lowercase it the same way
 WALLET = "GCRWK2JRTLTWT5L6H7V3XBBZLQVQXXAM455MUN3KLPF4VN5JKQVIW2MR"
-PREFIX = b"handlepay.identity.v1"
+PREFIX = b"fliud.identity.v1"
 
 # Account objects shaped like Privy's linked_accounts entries for each source.
 ACCOUNTS = {

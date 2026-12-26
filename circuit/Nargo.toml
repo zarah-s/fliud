@@ -1,7 +1,7 @@
 [package]
-name = "handlepay_identity"
+name = "fliud_identity"
 type = "bin"
-authors = ["HandlePay"]
+authors = ["Fliud"]
 compiler_version = ">=1.0.0"
 
 [dependencies]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the Soroban verifier key constants from a raw gnark Groth16 VK.
 
-Usage: vk-to-soroban.py <handlepay_identity.vk> <verifying_key.rs>
+Usage: vk-to-soroban.py <fliud_identity.vk> <verifying_key.rs>
 
 The input must be the raw (uncompressed point) encoding produced by sunspot setup /
 keyraw, with one BSB22 Pedersen commitment key. See docs/PROOF_PATH.md.
@@ -31,7 +31,7 @@ def fmt_array(name: str, data: bytes, elem_len: int, nested: bool = False) -> st
 
 def main() -> None:
     if len(sys.argv) != 3:
-        sys.exit("usage: vk-to-soroban.py <handlepay_identity.vk> <verifying_key.rs>")
+        sys.exit("usage: vk-to-soroban.py <fliud_identity.vk> <verifying_key.rs>")
     vk = Path(sys.argv[1]).read_bytes()
     cursor = 0
 

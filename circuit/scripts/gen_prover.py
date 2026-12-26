@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Prover.toml for the handlepay_identity circuit.
+"""Build Prover.toml for the fliud_identity circuit.
 
 Usage:
   gen_prover.py --jwt <token> --pubkey <signer.pem> --type email --value test-9988@privy.io [--wallet G...] [-o Prover.toml]
@@ -20,7 +20,7 @@ MAX_HEADER_B64_LEN = 128
 MAX_B64_LEN = 8000
 MAX_SIGNING_LEN = MAX_HEADER_B64_LEN + 1 + MAX_B64_LEN
 MAX_VALUE_LEN = 128
-HASH_PREFIX = b"handlepay.identity.v1"
+HASH_PREFIX = b"fliud.identity.v1"
 
 # Must match src/identity.nr: id -> (type string, value key, case_insensitive)
 TYPES = {

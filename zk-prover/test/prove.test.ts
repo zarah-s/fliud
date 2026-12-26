@@ -22,7 +22,7 @@ test('Stellar proving is on only when a proving key is configured', () => {
   assert.equal(stellarEnabled(configFromEnv({ ...base, SUNSPOT_PK_PATH: '/keys/x.pk' })), true);
   const fetched = configFromEnv({ ...base, SUNSPOT_PK_URL: 'https://example.invalid/x.pk', SUNSPOT_PK_SHA256: '0xABCD' });
   assert.equal(stellarEnabled(fetched), true);
-  assert.equal(fetched.sunspotPkPath, './data/sunspot/handlepay_identity.pk');
+  assert.equal(fetched.sunspotPkPath, './data/sunspot/fliud_identity.pk');
   assert.equal(fetched.sunspotPkSha256, 'abcd');
 });
 
@@ -44,7 +44,7 @@ test('reads the iat out of a Sunspot public witness and rejects other layouts', 
 });
 
 test('sunspotd client: starts the daemon once, matches responses by id, fails pending requests when it dies', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'handlepay-sunspotd-test-'));
+  const dir = await mkdtemp(join(tmpdir(), 'fliud-sunspotd-test-'));
   try {
     // A stand-in daemon speaking the protocol: ready line, then one response per request line.
     const daemon = join(dir, 'sunspotd.mjs');
@@ -52,7 +52,7 @@ test('sunspotd client: starts the daemon once, matches responses by id, fails pe
 import { createInterface } from 'node:readline';
 const args = process.argv.slice(2);
 if (args[args.indexOf('--pk') + 1] !== ${JSON.stringify(join(dir, 'k.pk'))}) { console.log(JSON.stringify({ ready: false, error: 'wrong pk' })); process.exit(1); }
-if (args[args.indexOf('--ccs') + 1] !== ${JSON.stringify(join(dir, 'handlepay_identity.42.gnark-v0.16.4.ccs'))}) { console.log(JSON.stringify({ ready: false, error: 'ccs not cached next to the key by ACIR hash and gnark version: ' + args.join(' ') })); process.exit(1); }
+if (args[args.indexOf('--ccs') + 1] !== ${JSON.stringify(join(dir, 'fliud_identity.42.gnark-v0.16.4.ccs'))}) { console.log(JSON.stringify({ ready: false, error: 'ccs not cached next to the key by ACIR hash and gnark version: ' + args.join(' ') })); process.exit(1); }
 console.log(JSON.stringify({ ready: true, constraints: 7, publicInputs: 11, loadMs: 1, ccs: 'read' }));
 for await (const line of createInterface({ input: process.stdin })) {
   const req = JSON.parse(line);
@@ -71,11 +71,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const client = new SunspotDaemon(cfg);
     // The cache name carries the ACIR hash and the gnark version (circuit/version.json sunspotGnark),
     // so a constraint system from another toolchain is never used against these keys.
-    assert.equal(sunspotCcsPath(cfg), join(dir, 'handlepay_identity.42.gnark-v0.16.4.ccs'));
+    assert.equal(sunspotCcsPath(cfg), join(dir, 'fliud_identity.42.gnark-v0.16.4.ccs'));
     assert.equal(sunspotCcsPath({ ...cfg, sunspotCcsPath: '/x/y.ccs' }), '/x/y.ccs');
     const { sunspotGnark: _omitted, ...untagged } = JSON.parse(await readFile(cfg.versionJson, 'utf8'));
     await writeFile(join(dir, 'version.json'), JSON.stringify(untagged));
-    assert.equal(sunspotCcsPath({ ...cfg, versionJson: join(dir, 'version.json') }), join(dir, 'handlepay_identity.42.ccs'));
+    assert.equal(sunspotCcsPath({ ...cfg, versionJson: join(dir, 'version.json') }), join(dir, 'fliud_identity.42.ccs'));
     const info = await client.start();
     assert.equal(info.constraints, 7);
     assert.equal(info.ccs, 'read');

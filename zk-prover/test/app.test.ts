@@ -11,7 +11,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const SERVED_VERSION: number = JSON.parse(readFileSync(join(here, '..', 'circuit', 'version.json'), 'utf8')).circuitVersion;
 const pemFile = join(here, '..', '..', 'circuit', 'test', 'fixtures', 'test_es256_public.pem');
 const cfg = configFromEnv({ ...process.env, PRIVY_JWKS_URL: undefined, PRIVY_PUBLIC_KEY_PEM_FILE: pemFile,
-  CIRCUIT_JSON: join(here, '..', 'circuit', 'handlepay_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
+  CIRCUIT_JSON: join(here, '..', 'circuit', 'fliud_identity.json'), VK_PATH: join(here, '..', 'circuit', 'vk'),
   CIRCUIT_VERSION_JSON: join(here, '..', 'circuit', 'version.json'), ALLOW_HTTP_CALLBACKS: 'true', MAX_QUEUE: '0', DB_PATH: ':memory:' });
 const SECRET = 's3cret';
 const app = createApp(cfg, SECRET);

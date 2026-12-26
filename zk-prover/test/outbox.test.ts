@@ -24,7 +24,7 @@ async function flakyReceiver(failures: number) {
 }
 
 test('outbox rows survive across instances (a restart) and are delivered by the dispatcher', async () => {
-  const dbPath = join(mkdtempSync(join(tmpdir(), 'handlepay-outbox-')), 'prover.db');
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'fliud-outbox-')), 'prover.db');
   const hook = await flakyReceiver(0);
   try {
     // "Before the restart": a job was proven and stored, delivery never happened.

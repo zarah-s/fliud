@@ -21,7 +21,7 @@ const W3 = 'GD3FY4HKO34Y3FKWSRTVMWNHHVJH3N3LDNKRCG26LPFQC6XUTFAXTI4V';
 
 /** Reference output from the Python witness generator, for the same request. */
 function pythonToml(type: string, value: string, wallet?: string, token = jwt, pem = pemFile): string {
-  const out = join(process.env.TMPDIR ?? '/tmp', `handlepay-parity-${process.pid}.toml`);
+  const out = join(process.env.TMPDIR ?? '/tmp', `fliud-parity-${process.pid}.toml`);
   const args = ['scripts/gen_prover.py', '--jwt', token, '--pubkey', pem, '--type', type, '--value', value, '-o', out];
   if (wallet) args.push('--wallet', wallet);
   execFileSync('python3', args, { cwd: circuitDir, stdio: 'pipe' });

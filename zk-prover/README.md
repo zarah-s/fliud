@@ -1,7 +1,7 @@
-# http-prover
+# zk-prover
 
 Generate identity attestations from Privy-signed tokens. The service proves a linked identity
-and, when supplied, a linked wallet. Verify the output with the HandlePay verifier.
+and, when supplied, a linked wallet. Verify the output with the Fliud verifier.
 
 The Express API uses a shared bearer secret. Circuit solving runs in a worker thread with
 `noir_js`. Proofs use the resident Sunspot Groth16 prover.
@@ -11,7 +11,7 @@ The Express API uses a shared bearer secret. Circuit solving runs in a worker th
 `POST /attestations` — `Authorization: Bearer <AUTH_TOKEN>`
 
 ```json
-{ "identityType": "email", "identityValue": "you@example.com", "jwt": "<privy identity token>", "wallet": "G...", "version": 4, "network": "stellar" }
+{ "identityType": "email", "identityValue": "you@example.com", "jwt": "<privy identity token>", "wallet": "G...", "version": 5, "network": "stellar" }
 ```
 
 `network` accepts `stellar` (default). `publicInputs` is the base64 encoding of Sunspot's complete
@@ -22,7 +22,7 @@ Response:
 
 ```json
 { "proof": "<base64>", "publicInputs": "<base64>", "publicWitness": "<base64>", "proofPayload": "<base64>", "wallet": "G...", "identityType": "email", "issuedAt": 1789240094,
-  "network": "stellar", "circuitVersion": 4, "vkHash": "0x648ac5a788d8bbaff726e7a46385abcea498bb201e2ffcdc34d019a13f3f337f", "kid": "…" }
+  "network": "stellar", "circuitVersion": 5, "vkHash": "0x5cd6e6d2e8cea6e29dad55994aa1e91c634f91db8e96dcac0f0a83e136a890b6", "kid": "…" }
 ```
 
 `proofPayload` is the base64 encoding of `proof || publicWitness` (752 bytes: 388-byte Groth16 proof followed by the 364-byte Sunspot public witness). `publicInputs` and `publicWitness` are the same 364-byte witness encoding.
@@ -95,10 +95,10 @@ if keys/artifacts do not match. Every attestation carries the `vkHash` of the pr
 
 ## Running
 
-Run these commands from `http-prover/`.
+Run these commands from `zk-prover/`.
 
 ```sh
-cd http-prover
+cd zk-prover
 yarn install
 cp .env.example .env && $EDITOR .env
 yarn build && yarn start

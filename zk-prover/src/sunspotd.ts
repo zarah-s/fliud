@@ -1,4 +1,4 @@
-// Client for `sunspotd`, the resident Sunspot prover (http-prover/sunspotd/main.go). The daemon
+// Client for `sunspotd`, the resident Sunspot prover (zk-prover/sunspotd/main.go). The daemon
 // loads the ACIR, the constraint system and the multi-gigabyte proving key once, then proves on
 // request over stdin/stdout, one JSON object per line. Starting it costs the key's load time, a
 // prove costs no I/O beyond the witness, and the key is resident in exactly one process.

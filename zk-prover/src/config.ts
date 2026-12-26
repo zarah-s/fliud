@@ -11,7 +11,7 @@ export interface CircuitVersion {
   circuitVersion: number;
   /** sha256 of the legacy Barretenberg vk artifact (unused on Stellar, pinned for artifact integrity). */
   vkSha256: string;
-  /** sha256 of the raw gnark Sunspot vk deployed in handlepay-verifier; reported as attestation vkHash. */
+  /** sha256 of the raw gnark Sunspot vk deployed in fliud-verifier; reported as attestation vkHash. */
   sunspotVkSha256: string;
   /** nargo's `hash` of the circuit artifact the vk was generated from. */
   circuitHash: string;
@@ -31,7 +31,7 @@ export interface ProverConfig {
   /** circuit/version.json copied next to the artifacts by `yarn sync`. */
   versionJson: string;
   bbBin: string;
-  /** The resident Sunspot prover (http-prover/sunspotd). */
+  /** The resident Sunspot prover (zk-prover/sunspotd). */
   sunspotdBin: string;
   /** The ACIR compiled with the Noir release Sunspot reads; `<path>.gz` is the committed form. */
   sunspotAcirPath: string;
@@ -74,15 +74,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ProverConfi
         })();
   const defaultBb = existsSync(join(homedir(), '.bb', 'bb')) ? join(homedir(), '.bb', 'bb') : 'bb';
   return {
-    circuitJson: env.CIRCUIT_JSON ?? './circuit/handlepay_identity.json',
+    circuitJson: env.CIRCUIT_JSON ?? './circuit/fliud_identity.json',
     vkPath: env.VK_PATH ?? './circuit/vk',
     versionJson: env.CIRCUIT_VERSION_JSON ?? './circuit/version.json',
     bbBin: env.BB_BIN ?? defaultBb,
     sunspotdBin: env.SUNSPOTD_BIN ?? 'sunspotd',
-    sunspotAcirPath: env.SUNSPOT_ACIR_PATH ?? './circuit/handlepay_identity.sunspot.json',
+    sunspotAcirPath: env.SUNSPOT_ACIR_PATH ?? './circuit/fliud_identity.sunspot.json',
     sunspotCcsPath: env.SUNSPOT_CCS_PATH || undefined,
-    sunspotPkPath: env.SUNSPOT_PK_PATH || (env.SUNSPOT_PK_URL ? './data/sunspot/handlepay_identity.pk' : undefined),
-    sunspotVkPath: env.SUNSPOT_VK_PATH || (env.SUNSPOT_VK_URL ? './data/sunspot/handlepay_identity.vk' : undefined),
+    sunspotPkPath: env.SUNSPOT_PK_PATH || (env.SUNSPOT_PK_URL ? './data/sunspot/fliud_identity.pk' : undefined),
+    sunspotVkPath: env.SUNSPOT_VK_PATH || (env.SUNSPOT_VK_URL ? './data/sunspot/fliud_identity.vk' : undefined),
     sunspotPkUrl: env.SUNSPOT_PK_URL || undefined,
     sunspotPkSha256: env.SUNSPOT_PK_SHA256?.toLowerCase().replace(/^0x/, '') || undefined,
     sunspotVkUrl: env.SUNSPOT_VK_URL || undefined,
@@ -153,7 +153,7 @@ export function sunspotCcsPath(cfg: ProverConfig): string {
   if (cfg.sunspotCcsPath) return cfg.sunspotCcsPath;
   const gnark = readVersionJson(cfg).sunspotGnark;
   const tag = gnark ? `.gnark-${gnark.replace(/[^0-9A-Za-z.-]/g, '')}` : '';
-  return join(dirname(cfg.sunspotPkPath!), `handlepay_identity.${readCircuitHash(cfg.sunspotAcirPath)}${tag}.ccs`);
+  return join(dirname(cfg.sunspotPkPath!), `fliud_identity.${readCircuitHash(cfg.sunspotAcirPath)}${tag}.ccs`);
 }
 
 /**

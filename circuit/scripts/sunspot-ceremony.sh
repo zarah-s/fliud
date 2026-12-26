@@ -24,11 +24,11 @@ set -euo pipefail
 
 usage() { sed -n '2,27p' "$0"; exit 2; }
 CIRCUIT=$(cd "$(dirname "$0")/.." && pwd)
-NAME=handlepay_identity
+NAME=fliud_identity
 OUT=$CIRCUIT/target/sunspot
 PROD=$OUT/production
 CEREMONY=$PROD/ceremony
-PTAU_DIR=${HANDLEPAY_TOOLS_DIR:-$CIRCUIT/../.tools}/ptau
+PTAU_DIR=${FLIUD_TOOLS_DIR:-$CIRCUIT/../.tools}/ptau
 TS=${TRUSTED_SETUP_BIN:-trusted-setup}
 command -v "$TS" >/dev/null || { echo "trusted-setup not on PATH: source .tools/env.sh" >&2; exit 1; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }

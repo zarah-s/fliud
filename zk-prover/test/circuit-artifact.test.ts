@@ -10,22 +10,22 @@ import { checkCircuitHash, ensureCircuitJson, loadCircuitVersion } from '../src/
 const here = dirname(fileURLToPath(import.meta.url));
 
 test('the committed .gz inflates to a circuit bb and noir_js can load, matching the full build', () => {
-  const gz = join(here, '..', 'circuit', 'handlepay_identity.json.gz');
-  const dir = mkdtempSync(join(tmpdir(), 'handlepay-circuit-'));
-  writeFileSync(join(dir, 'handlepay_identity.json.gz'), readFileSync(gz));
-  const cfg = { circuitJson: join(dir, 'handlepay_identity.json') } as Parameters<typeof ensureCircuitJson>[0];
+  const gz = join(here, '..', 'circuit', 'fliud_identity.json.gz');
+  const dir = mkdtempSync(join(tmpdir(), 'fliud-circuit-'));
+  writeFileSync(join(dir, 'fliud_identity.json.gz'), readFileSync(gz));
+  const cfg = { circuitJson: join(dir, 'fliud_identity.json') } as Parameters<typeof ensureCircuitJson>[0];
   ensureCircuitJson(cfg);
   assert.ok(existsSync(cfg.circuitJson));
   const slim = JSON.parse(readFileSync(cfg.circuitJson, 'utf8'));
   assert.deepEqual(Object.keys(slim).sort(), ['abi', 'bytecode', 'hash', 'noir_version']);
-  const full = JSON.parse(readFileSync(join(here, '..', 'circuit', 'handlepay_identity.json'), 'utf8'));
+  const full = JSON.parse(readFileSync(join(here, '..', 'circuit', 'fliud_identity.json'), 'utf8'));
   assert.equal(slim.bytecode, full.bytecode);
   assert.equal(slim.hash, full.hash);
   ensureCircuitJson(cfg); // idempotent
 });
 
 test('a missing archive is reported clearly', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'handlepay-circuit-'));
+  const dir = mkdtempSync(join(tmpdir(), 'fliud-circuit-'));
   assert.throws(() => ensureCircuitJson({ circuitJson: join(dir, 'x.json') } as never), /run yarn sync/);
   writeFileSync(join(dir, 'y.json.gz'), gzipSync('{"bytecode":"","abi":{},"hash":"0","noir_version":"t"}'));
   ensureCircuitJson({ circuitJson: join(dir, 'y.json') } as never);
@@ -35,17 +35,17 @@ test('a missing archive is reported clearly', () => {
 test('startup accepts the committed artifacts and refuses a rebuilt circuit with the right vk', () => {
   const circuitDir = join(here, '..', 'circuit');
   const version = JSON.parse(readFileSync(join(circuitDir, 'version.json'), 'utf8'));
-  const dir = mkdtempSync(join(tmpdir(), 'handlepay-circuit-'));
-  writeFileSync(join(dir, 'handlepay_identity.json.gz'), readFileSync(join(circuitDir, 'handlepay_identity.json.gz')));
-  const cfg = { circuitJson: join(dir, 'handlepay_identity.json'), vkPath: join(circuitDir, 'vk'), versionJson: join(circuitDir, 'version.json') } as Parameters<typeof loadCircuitVersion>[0];
+  const dir = mkdtempSync(join(tmpdir(), 'fliud-circuit-'));
+  writeFileSync(join(dir, 'fliud_identity.json.gz'), readFileSync(join(circuitDir, 'fliud_identity.json.gz')));
+  const cfg = { circuitJson: join(dir, 'fliud_identity.json'), vkPath: join(circuitDir, 'vk'), versionJson: join(circuitDir, 'version.json') } as Parameters<typeof loadCircuitVersion>[0];
   ensureCircuitJson(cfg);
   const v = loadCircuitVersion(cfg);
   assert.equal(v.circuitVersion, version.circuitVersion);
   assert.equal(v.circuitHash, version.circuitHash);
   assert.match(v.sunspotCircuitHash, /^\d+$/);
   // The committed Sunspot ACIR is the one the Sunspot keys were generated from.
-  const sunspot = join(dir, 'handlepay_identity.sunspot.json');
-  writeFileSync(sunspot, gunzipSync(readFileSync(join(circuitDir, 'handlepay_identity.sunspot.json.gz'))));
+  const sunspot = join(dir, 'fliud_identity.sunspot.json');
+  writeFileSync(sunspot, gunzipSync(readFileSync(join(circuitDir, 'fliud_identity.sunspot.json.gz'))));
   checkCircuitHash(sunspot, v.sunspotCircuitHash, 'test');
   // Same source recompiled: a different nargo hash with the same vk must not start.
   const rebuilt = readFileSync(cfg.circuitJson, 'utf8').replace(/"hash":"\d+"/, '"hash":"7903614907720444181"');
