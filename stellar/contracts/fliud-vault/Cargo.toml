@@ -1,0 +1,20 @@
+[package]
+name = "fliud-vault"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+fliud-types = { path = "../../crates/fliud-types" }
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+fliud-policy = { path = "../fliud-policy" }
+fliud-router = { path = "../fliud-router" }
+fliud-test-fixtures = { path = "../../crates/fliud-test-fixtures" }
+fliud-verifier = { path = "../fliud-verifier" }
+soroban-sdk = { workspace = true, features = ["testutils"] }

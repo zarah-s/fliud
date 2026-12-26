@@ -1,23 +1,24 @@
-# Deploying HandlePay on Stellar
+# Deploying Fliud
 
-This guide covers building, deploying, wiring, and smoke-testing the Stellar-only HandlePay MVP.
-All addresses below are Stellar strkeys (`G...` accounts, `C...` contract IDs). The default target
-is testnet; mainnet requires a production Groth16 ceremony key (see the last section).
+This guide covers building, deploying, wiring, and smoke-testing the Fliud wallet stack on
+Stellar/Soroban. All addresses below are Stellar strkeys (`G...` accounts, `C...` contract IDs). The
+default target is testnet; mainnet requires a production Groth16 ceremony key (see the last
+section).
 
 ## Pinned artifacts
 
-`circuit/version.json` and `http-prover/circuit/version.json` are identical and pin one circuit
-version across the prover, backend, frontend, and `handlepay-verifier`:
+`circuit/version.json` and `zk-prover/circuit/version.json` are identical and pin one circuit
+version across the prover, backend, frontend, and `fliud-verifier`:
 
 | Field                                | Value                                                                                                                                      |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `circuitVersion`                     | `4` (Stellar-only; reserved `wallet` input forced to zero)                                                                                 |
-| `vkSha256`                           | `0x6c6f145bd929a5e3a8ca1e3c875f3c0e13e7be11f71fc8ad7bbaad9ddb5e9a78` (legacy Barretenberg vk; integrity pin only, unused on Stellar)                                                        |
-| `sunspotVkSha256`                    | `0x648ac5a788d8bbaff726e7a46385abcea498bb201e2ffcdc34d019a13f3f337f` (raw gnark vk embedded in `handlepay-verifier`; attestation `vkHash`) |
-| `sunspotCcsSha256`                   | `0xe66cf1d74390db3bfbc0fbea16ff4776cec775af031937aae9d7afb0a7e1c47d`                                                                       |
-| `circuitHash` / `sunspotCircuitHash` | `14237875726188105556` / `9403612958254989444`                                                                                                 |
+| `circuitVersion`                     | `5` (reserved `wallet` input forced to zero; `fliud.identity.v1` domain)                                                                                 |
+| `vkSha256`                           | `0x6c6f145bd929a5e3a8ca1e3c875f3c0e13e7be11f71fc8ad7bbaad9ddb5e9a78` (legacy Barretenberg vk; integrity pin only, unused by the Soroban verifier)                                                        |
+| `sunspotVkSha256`                    | `0x5cd6e6d2e8cea6e29dad55994aa1e91c634f91db8e96dcac0f0a83e136a890b6` (raw gnark vk embedded in `fliud-verifier`; attestation `vkHash`) |
+| `sunspotCcsSha256`                   | `0xd25ea5139af7c4f5c75f28c584523184f0f6d4b5463c395231e6814d4c9e050c`                                                                       |
+| `circuitHash` / `sunspotCircuitHash` | `14174780097776536311` / `14451716106811568947`                                                                                                 |
 | Toolchain                            | Noir `1.0.0-beta.9` (main ACIR), `1.0.0-beta.22` (Sunspot ACIR), Sunspot gnark `v0.16.4`, `bb 5.0.0` (legacy)                              |
-| Hash domain                          | `handlepay.identity.v1`                                                                                                                    |
+| Hash domain                          | `fliud.identity.v1`                                                                                                                    |
 
 Changing the circuit or compiler produces a new VK and requires a new `circuitVersion`, new
 `verifying_key.rs`, and a fresh proving key; see `docs/PROOF_PATH.md`.
@@ -26,7 +27,7 @@ Changing the circuit or compiler produces a new VK and requires a new `circuitVe
 
 ```sh
 cd stellar && cargo test && stellar contract build
-cd ../http-prover && yarn test
+cd ../zk-prover && yarn test
 cd ../circuit && sh test/e2e.sh && sh test/adversarial.sh && sh test/email_sources.sh && node test/structure-audit.mjs
 cd ../backend && npm run typecheck && npm run build
 cd ../frontend && npm run typecheck && npm run build
@@ -47,8 +48,8 @@ stellar/scripts/deploy-testnet.sh --source alice --network testnet \
   --signer-key <128-hex-chars> --signer-key <128-hex-chars>
 ```
 
-The script deploys one shared `handlepay_verifier`, `handlepay_router`, `handlepay_policy`,
-and `handlepay_batch`, then deploys one `handlepay_vault` per requested identity type and initializes
+The script deploys one shared `fliud_verifier`, `fliud_router`, `fliud_policy`,
+and `fliud_batch`, then deploys one `fliud_vault` per requested identity type and initializes
 everything in an order that breaks the router/policy/vault address cycle:
 
 1. `policy.initialize(authority, router, fee_bps)`
@@ -79,14 +80,14 @@ and the batch contract ID for `VITE_BATCH_ID` / `BATCH_ID`.
 The current testnet wiring is recorded in `deployments/testnet.json`; the generated local `.env`
 files are ignored by git.
 
-## 3. Configure and start the HTTP prover
+## 3. Configure and start the ZK prover
 
-Copy `http-prover/.env.example` to `http-prover/.env` and set:
+Copy `zk-prover/.env.example` to `zk-prover/.env` and set:
 
 - `AUTH_TOKEN` — strong server-side secret sent as `Authorization: Bearer <AUTH_TOKEN>`.
 - `PRIVY_JWKS_URL` — the real Privy app JWKS URL(s), comma-separated for key rotation. Leave
   `PRIVY_PUBLIC_KEY_PEM_FILE` unset outside local fixture testing.
-- `SUNSPOT_PK_PATH` / `SUNSPOT_VK_PATH` — paths to the pinned v4 sandbox proving/verifying keys,
+- `SUNSPOT_PK_PATH` / `SUNSPOT_VK_PATH` — paths to the pinned v5 sandbox proving/verifying keys,
   or `SUNSPOT_PK_URL` / `SUNSPOT_PK_SHA256` / `SUNSPOT_VK_URL` / `SUNSPOT_VK_SHA256` for remote keys.
   The proving key is several gigabytes and is intentionally not committed; provision it on a
   volume and verify its sha256 on startup.
@@ -95,9 +96,9 @@ Copy `http-prover/.env.example` to `http-prover/.env` and set:
 - `SUNSPOTD_BIN` — path to the resident `sunspotd` binary (see `circuit/scripts/sunspot-install.sh`).
 - `ALLOW_HTTP_CALLBACKS=false` in production (webhook delivery uses HTTPS only).
 
-The committed `http-prover/circuit/` artifacts must match `circuit/version.json`; run
-`cd http-prover && sh scripts/sync-circuit.sh --all` after rebuilding the circuit. Start with
-`cd http-prover && yarn install && yarn build && yarn start` (use `yarn dev` for source watching,
+The committed `zk-prover/circuit/` artifacts must match `circuit/version.json`; run
+`cd zk-prover && sh scripts/sync-circuit.sh --all` after rebuilding the circuit. Start with
+`cd zk-prover && yarn install && yarn build && yarn start` (use `yarn dev` for source watching,
 or your process manager / Docker image). Startup checks the
 committed circuit artifacts, their hashes against `version.json`, and the Sunspot key; a mismatch
 fails fast rather than serving invalid proofs. Confirm readiness with
@@ -114,10 +115,10 @@ Copy `backend/.env.example` to `backend/.env` and set:
   and token metadata cache. The schema is created automatically on startup.
 - `STELLAR_NETWORK`, `SOROBAN_RPC_URL`, `HORIZON_URL` (optional `NETWORK_PASSPHRASE`).
 - `ROUTER_ID` — deployed router contract ID.
-- `BATCH_ID` — deployed `handlepay-batch` contract ID used to verify/quote Claim all fees.
+- `BATCH_ID` — deployed `fliud-batch` contract ID used to verify/quote Claim all fees.
 - `RPC_SOURCE_ACCOUNT` — funded `G...` account used only as the source for read-only Soroban
   simulations (router deposits, owner cache, verifier allowlist, token metadata).
-- `PROVER_URL`, `PROVER_AUTH_TOKEN` — server-to-server HTTP prover endpoint and bearer secret.
+- `PROVER_URL`, `PROVER_AUTH_TOKEN` — server-to-server ZK prover endpoint and bearer secret.
   Keep the token on the backend only; never expose it to the browser.
 - `PROOF_TTL_SECONDS=604800` and `PROOF_FUTURE_SLACK_SECONDS=300` — must match the contract
   freshness policy (`MAX_PROOF_AGE_SECS` / `FUTURE_SLACK_SECS`).
@@ -150,7 +151,7 @@ is already taken, set `POSTGRES_PORT=5433` and update `DATABASE_URL` to match wh
 on the host. `POSTGRES_IMAGE` can override the database image if needed.
 
 The API listens on port `8788` (`/api/healthz` reports database, indexer, and prover status). For
-local host-based development, start PostgreSQL, the HTTP prover, then the API, and finally the
+local host-based development, start PostgreSQL, the ZK prover, then the API, and finally the
 frontend dev server; the root README's **Run locally** section has the complete startup order and
 health checks. If you start the API with Compose, do not also run the host API. It
 authenticates every user request with the Privy ID token, stores no raw ID tokens or JWTs,
@@ -173,6 +174,8 @@ VITE_ROUTER_ID=<router C...>
 VITE_VERIFIER_ID=<verifier C...>
 VITE_BATCH_ID=<batch C...>
 VITE_XLM_SAC_ID=<native XLM Stellar Asset Contract ID>
+VITE_AUTO_TRUST_ASSETS=   # optional CODE:ISSUER overrides; defaults to USDC on testnet, USDC+USDT on public
+VITE_SITE_URL=<production origin, e.g. https://usefliud.xyz>
 ```
 
 The frontend calls only the relative `/api` wallet BFF endpoints; there is no browser prover URL
@@ -190,15 +193,27 @@ The BFF also serves `GET /api/fees`, reading the sender-paid percentage transfer
 on-chain policy. When `BATCH_ID` is set, it reads the enforced Claim all fee rate and recipient from
 the batch contract; `FEE_RECIPIENT` and `BULK_CLAIM_FEE_BPS` (default `10`, i.e. 0.10% per claimed
 payout) remain fallbacks when no batch contract is configured. Individual claims remain free;
-Claim all shows the calculated fee in an approval dialog and invokes `handlepay-batch.claim_all`
+Claim all shows the calculated fee in an approval dialog and invokes `fliud-batch.claim_all`
 once, which claims every deposit and transfers the fee atomically. The batch contract computes the
 fee from chain state, so clients cannot bypass it. For issued assets, ensure the fee recipient
-account can hold that asset (trustline) if Claim all will be used with it.
+account can hold that asset (trustline) if Claim all will be used with it. The frontend preflights
+this against Horizon before opening or submitting Claim all and tells the user to claim those
+payments individually (which are free) when the fee account cannot receive the asset. To add the
+trustline from the fee recipient's Stellar CLI identity, submit a `change-trust` transaction for
+each asset Claim all may collect (for example, on testnet):
+
+```sh
+stellar tx new change-trust \
+  --source-account <fee-recipient-identity> \
+  --line USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 \
+  --network testnet \
+  --network-passphrase 'Test SDF Network ; September 2015'
+```
 
 The frontend normalizes identity values client-side to match `circuit/src/identity.nr` and
-`handlepay-types::normalize_identity_value` (ASCII-lowercase for all types except `phone` and
+`fliud-types::normalize_identity_value` (ASCII-lowercase for all types except `phone` and
 `wallet`), enforces valid Stellar strkeys for wallet identities, and bounds refund windows to
-60..2,592,000 seconds. Discord linked-account values from Privy use the legacy `username#0`
+86,400..2,592,000 seconds (1 to 30 days). Discord linked-account values from Privy use the legacy `username#0`
 suffix for modern usernames. The BFF stores only the linked Discord handle metadata (canonical
 `username#N`, base username, discriminator, and identity hash) in `discord_identity_directory`,
 syncing it on `GET /api/me` and clearing it when the account is unlinked. `GET
@@ -210,19 +225,25 @@ proof; the UI displays `#0` handles without the suffix while preserving nonzero 
 
 ## 6. Testnet smoke flow
 
-1. In the Privy dashboard, enable the login methods you want (email OTP plus any social providers;
+1. In the Privy dashboard, enable the login methods you want (email OTP, SMS, passkeys/biometrics, and any social providers;
    social providers require their OAuth client credentials) and allow the frontend origin. The
-   frontend requests `email`, `google`, `twitter`, `discord`, `github`, and `farcaster` from Privy.
-   The shared OAuth callback is `https://auth.privy.io/api/v1/oauth/callback`.
+   frontend requests `email`, `sms`, `google`, `twitter`, `discord`, `github`, `linkedin`, `apple`, `telegram`, `tiktok`, `instagram`, `farcaster`, and `passkey` from Privy. Passkey
+   prompts are handled by Privy's login modal when passkeys are enabled in the dashboard. The shared OAuth callback is
+   `https://auth.privy.io/api/v1/oauth/callback`.
 2. Sign in with Privy in the frontend. After the authenticated profile loads, the frontend
-   automatically creates the Privy embedded Stellar wallet, registers its `G...` address with the
-   BFF, and displays it in Home/Profile. On testnet, use **Add testnet XLM** (Friendbot) or fund the
-   account externally.
+   automatically creates the Privy embedded wallet, registers its `G...` address with the
+   BFF, activates and funds it automatically on testnet (Friendbot), waits for Horizon to show the
+   new account, refreshes balances without a manual reload, adds the USDC trustline, and shows a
+   testnet-only wallet-ready dialog (10,000 test XLM via Friendbot). On mainnet/public, an
+   inactive wallet shows a funding dialog after Privy authentication with its full address, copy
+   action, and recommended 2 XLM balance; the dialog polls automatically, includes a "Check now"
+   action, closes once active, then adds the USDC and USDT (USDT0) trustlines automatically. The
+   operator does not fund mainnet wallets.
 3. **Balances and pricing:** Home loads `/api/balances`, which returns all Stellar account balances
    (XLM and issued assets) plus cached CoinGecko USD quotes and a portfolio `totalUsd`. Unpriced
    assets still appear with their token amount and show no USD value. `COINGECKO_API_URL` can
    override the CoinGecko-compatible price endpoint.
-4. **Pay:** in Send, enter a recipient in the unified recipient field. A raw Stellar `G...` address auto-selects Wallet and submits a free classic Horizon payment directly to that account; other identity values are validated by type and fund a deposit in the matching vault (`fund(...)`). For identity sends, the protocol fee is added on top so the recipient receives the exact entered amount. The claim window is under the collapsed **Advanced** toggle. For GitHub recipients, `GET /api/recipients/preview` returns the public GitHub profile (name, avatar, bio, profile link) when available; Discord usernames are resolved against the linked-handle directory (blocking ambiguous discriminators); other identity types return an explicit unsupported note because they have no unauthenticated public lookup. The router emits `deposit_created`; note the deposit ID or wait for the indexer. Direct wallet transfers are merged into Portfolio/activity from Horizon. The BFF's `HORIZON_URL` must point at the matching network's Horizon for direct transfers to appear.
+4. **Pay:** in Send, upload a Fliud payment QR image to prefill recipient, amount, and token, or enter a recipient in the unified recipient field. A raw wallet `G...` address auto-selects Wallet and submits a free classic Horizon payment directly to that account; other identity values are validated by type and fund a deposit in the matching vault (`fund(...)`). For identity sends, the protocol fee is added on top so the recipient receives the exact entered amount. The claim window is under the collapsed **Advanced** toggle (default 7 days, 1–30 days). Payment links navigated from QR codes open Send immediately when authenticated and prefill after sign-in. For GitHub recipients, `GET /api/recipients/preview` returns the public GitHub profile (name, avatar, bio, profile link) when available; Discord usernames are resolved against the linked-handle directory (blocking ambiguous discriminators); other identity types return an explicit unsupported note because they have no unauthenticated public lookup. The router emits `deposit_created`; note the deposit ID or wait for the indexer. Direct wallet transfers are merged into Portfolio/activity from Horizon. The BFF's `HORIZON_URL` must point at the matching network's Horizon for direct transfers to appear.
 5. **Inbox:** open the Inbox. The indexer reconciles router events; `/api/inbox` lazily warms proofs only for identities linked to the signed-in user that have claimable deposits. Payments show the matching linked credential when available. Claimed deposits persist the claim transaction hash and ledger close time from `deposit_settled`, and `/api/activity` emits a separate `kind: "claim"` received row so claims appear in Recent activity and Portfolio after indexer catch-up (the UI also inserts an optimistic claim row).
 6. **Claim:** prepare the claim through the BFF (`POST /api/claims/prepare`). The BFF returns the
    owner wallet and either `proofSource: "owner_cache"` (fresh, revision-matching cache) or a
@@ -230,17 +251,20 @@ proof; the UI displays `#0` handles without the suffix while preserving nonzero 
    builds the vault `claim` transaction, signs the transaction hash with the Privy embedded wallet,
    and submits it. On testnet, an unfunded embedded wallet is activated via Friendbot automatically
    during wallet provisioning and before sending/claiming if it is still missing; on mainnet the
-   wallet needs a small XLM account reserve to activate, and the UI explains that before failing.
+   wallet needs a small XLM account reserve to activate, and the funding dialog polls for activation
+   with a manual check action. Missing automatic trustlines for USDC/USDT are added before claiming
+   or refunding.
    A completed single claim or Claim all shows a success dialog and adds a claim entry to activity.
    The verifier returns `(signer_key, iat, identity_hash, wallet_hash)`; the router checks the signer-key allowlist,
    freshness, and owner binding, then settles the net amount to the bound wallet.
 7. **Second claim / Claim all:** fund another deposit to the same identity and claim again; a
    fresh proof-backed owner cache lets the vault settle with `proof = None`. `Claim all` invokes
    the batch contract in a single transaction to claim all selected deposits and collect its
-   on-chain-calculated convenience fee.
+   on-chain-calculated convenience fee. The frontend preflights the fee recipient's trustlines for
+   each involved token and advises free individual claims when the fee recipient cannot hold one.
 8. **Refresh / refund:** `refresh_proof(...)` revalidates the cache after key rotation or a
    wallet change; after the deposit's chosen claim/refund window (default 7 days, customizable
-   from 1 minute to 30 days at funding) has elapsed, `refund(id)` can return funds to the
+   from 1 day to 30 days at funding) has elapsed, `refund(id)` can return funds to the
    refunder (or funder), authorized by that refund recipient. Expiry is not an automatic sweep:
    funds are not reversed on their own, and the recipient can still claim until the deposit is
    claimed or refunded. Replaying a consumed deposit fails.
@@ -250,13 +274,17 @@ proof; the UI displays `#0` handles without the suffix while preserving nonzero 
 
 ## Mainnet blockers
 
-- The embedded v4 Groth16 key is a development single-party setup. Before mainnet, run a
+- The embedded v5 Groth16 key is a development single-party setup. Before mainnet, run a
   multi-party phase-2 ceremony, generate a production key, bump `circuitVersion`, and redeploy
-  `handlepay-verifier`.
+  `fliud-verifier`.
 - Governance hardening is still optional/open: two-step authority transfer and timelocked
   verifier/policy/signer-key changes.
-- Confirm that the active Privy Stellar linked-wallet `wallet.address` matches Soroban
+- Confirm that the active Privy linked-wallet `wallet.address` matches Soroban
   `Address::to_string()` for the intended accounts before registering the signer key.
-- Live integration (real Privy JWKS/session tokens, PostgreSQL, and the resident Sunspot prover)
-  is wired locally but has not yet been exercised end-to-end on testnet; complete the browser Privy
-  login to verify a live identity token and the full fund -> prove -> claim -> refund flow.
+- Mainnet wallet activation is user-funded through the funding dialog (recommended 2 XLM to cover
+  the base account reserve plus USDC and USDT trustlines). Operator-sponsored activation is not
+  implemented; if added later, cap the sponsorship budget, rate-limit per user/IP/time window, add
+  abuse controls, and never grant withdrawal authority.
+- Live integration (real Privy JWKS/session tokens, PostgreSQL, and the resident Sunspot prover) has
+  been exercised on testnet for the main send/claim/refund flows; record a repeatable clean
+  end-to-end smoke run and complete the production ceremony/key rotation before mainnet.

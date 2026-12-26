@@ -1,29 +1,29 @@
-# HandlePay
+# Fliud
 
-HandlePay lets people send funds to an identity (email, handle, phone, wallet) and lets the owner claim to their Stellar wallet with a ZK proof of Privy ownership.
+Fliud lets people send funds to an identity (email, handle, phone, wallet) and lets the owner claim to their wallet with a ZK proof of Privy ownership.
 
 ## Layout
 
 - `circuit/` — Noir identity circuit, Sunspot/Groth16 build & proof scripts, and tests
-- `http-prover/` — Privy ES256 JWT verification, witness builder, and Stellar attestation API
+- `zk-prover/` — Privy ES256 JWT verification, witness builder, and Stellar attestation API
 - `backend/` — wallet API/BFF: Privy session auth, proof cache, router event indexer, Inbox API, and claim preparation, hardened with Helmet, CORS allowlisting, and rate limiting
 - `stellar/` — Soroban contracts for router, vault, policy, batch claims, and BN254 Groth16 verifier
 - `frontend/` — Privy wallet UI: balances, identity payments, indexed Inbox, and claim signing
 - `docs/PRODUCT_ARCHITECTURE.md` — product and system architecture handoff
-- `docs/IDENTITY.md` — linked-account mapping and Stellar wallet binding
+- `docs/IDENTITY.md` — linked-account mapping and wallet binding
 - `docs/PROOF_PATH.md` — Sunspot/Groth16 proof path and Soroban verifier design
 - `docs/PRIVY_CHECKS.md` — step-by-step Privy JWT/key verification checklist
 - `docs/DEPLOY.md` — local and testnet deployment walkthrough
 
 ## Run locally
 
-The local app needs PostgreSQL, the HTTP prover, the backend wallet API, and the frontend dev
+The local app needs PostgreSQL, the ZK prover, the backend wallet API, and the frontend dev
 server. Start them in that order. Keep each component's local `.env` configured (never commit
 `.env` files); if you are setting up a fresh checkout, copy each `.env.example` and follow
 `docs/DEPLOY.md` for the required values.
 
 Prerequisites: Node.js 22.13+, npm, Yarn 1.x, Docker, and the Sunspot/Groth16 proving artifacts
-already provisioned for the HTTP prover.
+already provisioned for the ZK prover.
 
 ### 1. Start PostgreSQL
 
@@ -37,10 +37,10 @@ The `db` service listens on `127.0.0.1:5432` by default and must be healthy befo
 starts. If port `5432` is already in use, set `POSTGRES_PORT` in `backend/.env` and update
 `DATABASE_URL` to the same port.
 
-### 2. Start the HTTP prover
+### 2. Start the ZK prover
 
 ```sh
-cd http-prover
+cd zk-prover
 yarn install
 yarn build
 yarn start
@@ -87,7 +87,7 @@ running.
 | Service | Address | Health check |
 | --- | --- | --- |
 | PostgreSQL | `127.0.0.1:5432` | `cd backend && docker compose ps` (state `healthy`) |
-| HTTP prover | `http://127.0.0.1:8787` | `curl -fsS http://127.0.0.1:8787/healthz` |
+| ZK prover | `http://127.0.0.1:8787` | `curl -fsS http://127.0.0.1:8787/healthz` |
 | Backend API | `http://127.0.0.1:8788` | `curl -fsS http://127.0.0.1:8788/api/healthz` |
 | Frontend | `http://localhost:5173` | open in browser |
 
@@ -97,4 +97,8 @@ API with Compose, `cd backend && docker compose down` stops the API and database
 
 ## Status
 
-The circuit, prover, contracts, wallet API/indexer, and frontend are wired for the Stellar claim path: fund an identity-bound deposit, discover it in the indexed Inbox, prove Privy ownership with a Sunspot Groth16 proof (or reuse a fresh router owner cache), verify on-chain, and claim to the bound Stellar wallet. Identity sends use a sender-paid percentage fee that is added on top of the recipient's exact amount with a claim window (collapsed under an Advanced toggle, default 7 days); unclaimed deposits can be refunded to the sender/refunder after the window, minus the protocol fee already earned; Home and Portfolio surface refundable payments, and the sender signs the vault refund through Privy after the backend's read-only `/api/refunds/prepare` checks recipient, deadline, and live deposit state. Direct sends to a raw Stellar `G...` address submit a free classic payment that arrives immediately and is merged into Portfolio/activity from Horizon. Single claims are free, while Claim all uses the on-chain batch contract to claim multiple deposits and collect its convenience fee atomically. Claims show a success dialog and appear as activity entries; errors and input validation surface in formatted dialogs. On testnet, unfunded embedded wallets are activated automatically via Friendbot before sending or claiming; mainnet wallets need a small XLM reserve to activate. GitHub recipients show a public profile preview in Send, while Discord recipients are resolved against the linked HandlePay Discord directory (blocking ambiguous discriminators); other identity types have no public lookup and show a verification note. Receive offers downloadable/shareable payment QR codes for the wallet or any linked identity (with a collapsed optional amount/token request) plus a QR image reader that validates parameters and prefills Send; the web flow uses image upload while the planned Flutter app can add live camera scanning. Portfolio statements export deduplicated CSV or designed PDF (optional PDF password), and Send/Claim/Activity flows can share the transaction hash or PNG/PDF receipts. The landing preview includes XLM, USDC, and USDT with real token logos. Proofs and owner caches expire after 7 days; the backend caches proofs without storing Privy identity tokens and sends prover requests server-side. The embedded Groth16 key is a development key from a single-party setup; a ceremony-generated key is required before mainnet. Testnet deployment IDs are recorded in `deployments/testnet.json`.
+The circuit, prover, contracts, wallet API/indexer, and frontend are wired for the claim path: fund an identity-bound deposit, discover it in the indexed Inbox, prove Privy ownership with a Sunspot Groth16 proof (or reuse a fresh router owner cache), verify on-chain, and claim to the bound wallet. Identity sends use a sender-paid percentage fee added on top of the recipient's exact amount, with a claim window (collapsed under an Advanced toggle, default 7 days, 1–30 days); unclaimed deposits can be refunded to the sender/refunder after the window, minus the protocol fee already earned. Home and Portfolio surface refundable payments, and the sender signs the vault refund through Privy after the backend's read-only `/api/refunds/prepare` checks recipient, deadline, and live deposit state. Expired-window deposits also surface on Home for the receiver with a shortcut into Inbox **Window ended**. Direct sends to a raw wallet `G...` address submit a free classic payment that arrives immediately and is merged into Portfolio/activity from Horizon. Single claims are free, while Claim all uses the on-chain batch contract to claim multiple deposits and collect its convenience fee atomically; the frontend preflights the configured fee recipient's ability to hold each claimed token and directs users to free individual claims when needed. Claims show a success dialog and appear as activity entries; errors and input validation surface in formatted dialogs.
+
+On testnet, unfunded embedded wallets are activated automatically via Friendbot, refreshed without a manual reload, and introduced with a wallet-ready dialog. On mainnet, an unfunded wallet shows a funding dialog after Privy authentication with its full address, copy action, recommended 2 XLM balance, and a check-again action; it closes automatically once active. The operator does not automatically fund mainnet wallets. After activation, the app adds missing automatic trustlines through Privy: USDC on testnet; USDC and USDT (the public network's USDT0 asset) on mainnet, configurable through `VITE_AUTO_TRUST_ASSETS`. Each trustline reserves 0.5 XLM in the user's account, so 2 XLM covers the base account reserve plus USDC and USDT trustlines.
+
+Sign-in uses Privy's login modal, including passkeys/biometrics when enabled, with configurable idle auto-lock (default 10 minutes) and OAuth history cleanup so Back does not reopen the Privy sign-in page. GitHub recipients show a public profile preview in Send, while Discord recipients are resolved against the linked Fliud Discord directory (blocking ambiguous discriminators); other identity types have no public lookup and show a verification note. Send includes QR image upload that validates and prefills recipient, amount, and token; Receive offers a compact two-card QR/share flow for the wallet or any linked identity with a collapsed optional amount/token request. Payment links navigate directly to Send when authenticated and prefill after sign-in using tab-scoped session storage with a 30-minute expiry. The mobile layout uses fixed bottom navigation with custom icons and an Inbox badge. Portfolio statements export deduplicated CSV or designed PDF (optional PDF password), and Send/Claim/Activity flows can share the transaction hash or PNG/PDF receipts. The landing preview includes XLM, USDC, and USDT with real token logos. Proofs and owner caches expire after 7 days; the backend caches proofs without storing Privy identity tokens and sends prover requests server-side. The embedded Groth16 key is a development key from a single-party setup; a ceremony-generated key is required before mainnet. Testnet deployment IDs are recorded in `deployments/testnet.json`.

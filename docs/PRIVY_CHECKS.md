@@ -1,12 +1,12 @@
-# Privy verification checklist (HandlePay)
+# Privy verification checklist (Fliud)
 
-This checklist verifies a Privy identity token and the prover configuration before a Stellar claim is accepted. It uses copy-paste commands that do not expose secrets. Do not paste real tokens into shared logs; use local shell variables.
+This checklist verifies a Privy identity token and the prover configuration before a claim is accepted. It uses copy-paste commands that do not expose secrets. Do not paste real tokens into shared logs; use local shell variables.
 
 ## 1) Find the Privy app ID and JWKS URL
 
 In the Privy dashboard:
 
-1. Open the app used by HandlePay.
+1. Open the app used by Fliud.
 2. Copy the **App ID** from app settings.
 3. Build the JWKS URL in this format:
 
@@ -17,7 +17,7 @@ https://auth.privy.io/api/v1/apps/<APP_ID>/jwks.json
 Confirm the prover is configured to trust that JWKS URL:
 
 ```sh
-cd http-prover
+cd zk-prover
 grep '^PRIVY_JWKS_URL=' .env
 ```
 
@@ -62,7 +62,7 @@ Check:
 - `iat` and `exp` are present and `exp` is in the future.
 - `iss` and `aud` match the expected Privy app values for this environment.
 - The requested `linked_accounts` entry exists.
-- The Stellar wallet entry is exact: `type` is `wallet` and `address` is the full Stellar `G...` address string expected by the claim.
+- The wallet entry is exact: `type` is `wallet` and `address` is the full `G...` wallet address string expected by the claim.
 
 ## 3) Confirm the JWKS contains the signing key
 
@@ -115,7 +115,7 @@ signature: OK
 
 ## 5) Derive the on-chain allowed signer key (raw P-256 x||y)
 
-The HandlePay verifier expects the Privy signer public key as raw uncompressed P-256 bytes without the `0x04` prefix: `x || y` (64 bytes).
+The Fliud verifier expects the Privy signer public key as raw uncompressed P-256 bytes without the `0x04` prefix: `x || y` (64 bytes).
 
 ```sh
 node --input-type=module -e '
@@ -143,12 +143,12 @@ Check:
 
 - `signerKeyBytes` is `64`.
 - `signerKeyHex` is 128 hex chars (64 bytes) and equals `xHex || yHex`.
-- This is the key configured as an allowed signer in the HandlePay verifier contract configuration for the target environment.
+- This is the key configured as an allowed signer in the Fliud verifier contract configuration for the target environment.
 
 ## 6) Prover/runtime checks
 
 ```sh
-cd http-prover
+cd zk-prover
 grep -E '^(PRIVY_JWKS_URL|PRIVY_PUBLIC_KEY_PEM_FILE|CIRCUIT_JSON|SUNSPOT_ACIR_PATH|SUNSPOT_PK_PATH|SUNSPOT_VK_PATH)=' .env
 yarn test
 ```

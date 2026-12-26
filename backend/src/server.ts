@@ -261,6 +261,7 @@ type RecipientPreview = {
   bio: string | null;
   profileUrl: string | null;
   note: string;
+  status: "success" | "warning" | "error";
   resolution?: DiscordResolution | null;
   resolvedIdentity?: string | null;
   resolutionMatches?: string[] | null;
@@ -284,13 +285,13 @@ function discordResolutionPreview(input: {
 }): RecipientPreview {
   let note: string;
   if (input.resolution === "ambiguous") {
-    note = `Multiple linked HandlePay Discord accounts match "${input.baseUsername}". Enter the full handle: ${input.matches.join(", ")}.`;
+    note = `Multiple linked Fliud Discord accounts match "${input.baseUsername}". Enter the full handle: ${input.matches.join(", ")}.`;
   } else if (input.resolution === "fallback") {
-    note = `No linked HandlePay Discord account matched "${input.baseUsername}". This will be sent to the modern handle ${input.baseUsername}#0; for a legacy account, enter ${input.baseUsername}#N.`;
+    note = `No linked Fliud Discord account matched "${input.baseUsername}". This will be sent to the modern handle ${input.baseUsername}#0; for a legacy account, enter ${input.baseUsername}#N.`;
   } else if (input.linked && input.resolvedIdentity) {
-    note = `Linked HandlePay Discord account matched: @${displayDiscordHandle(input.resolvedIdentity)}.`;
+    note = `Linked Fliud Discord account matched: @${displayDiscordHandle(input.resolvedIdentity)}.`;
   } else {
-    note = `No linked HandlePay Discord account matched @${displayDiscordHandle(input.resolvedIdentity ?? input.baseUsername)}. Double-check the exact handle before sending.`;
+    note = `No linked Fliud Discord account matched @${displayDiscordHandle(input.resolvedIdentity ?? input.baseUsername)}. Double-check the exact handle before sending.`;
   }
   return {
     verifiable: false,
@@ -302,6 +303,7 @@ function discordResolutionPreview(input: {
     bio: null,
     profileUrl: null,
     note,
+    status: input.linked && input.resolvedIdentity ? "success" : "warning",
     resolution: input.resolution,
     resolvedIdentity: input.resolvedIdentity,
     resolutionMatches: input.matches,
@@ -333,6 +335,7 @@ function unsupportedPreview(type: string): RecipientPreview {
     bio: null,
     profileUrl: null,
     note: `${label} has no public profile lookup here, so double-check the exact identity before sending.`,
+    status: "warning",
   };
 }
 
@@ -342,7 +345,7 @@ async function lookupGithubPreview(username: string): Promise<RecipientPreview> 
     {
       headers: {
         accept: "application/vnd.github+json",
-        "user-agent": "HandlePay/1.0",
+        "user-agent": "Fliud/1.0",
         ...(process.env.GITHUB_TOKEN
           ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
           : {}),
@@ -361,6 +364,7 @@ async function lookupGithubPreview(username: string): Promise<RecipientPreview> 
       bio: null,
       profileUrl: null,
       note: `No public GitHub profile was found for @${username}. Double-check the username before sending.`,
+      status: "warning",
     };
   }
   if (!response.ok) {
@@ -374,6 +378,7 @@ async function lookupGithubPreview(username: string): Promise<RecipientPreview> 
       bio: null,
       profileUrl: null,
       note: "GitHub profile preview is temporarily unavailable. Double-check the username before sending.",
+      status: "error",
     };
   }
   const profile = (await response.json()) as {
@@ -413,6 +418,7 @@ async function lookupGithubPreview(username: string): Promise<RecipientPreview> 
     bio,
     profileUrl,
     note: "Public GitHub profile matched. Confirm this is the person you intend to pay.",
+    status: "success",
   };
 }
 
@@ -665,6 +671,18 @@ function roundUsd(value: number): number {
   return Math.round(value * 1e8) / 1e8;
 }
 
+const STROOPS_PER_UNIT = 10_000_000n;
+const BASE_RESERVE_STROOPS = 5_000_000n;
+
+function formatStroops(stroops: bigint): string {
+  const whole = stroops / STROOPS_PER_UNIT;
+  const fraction = (stroops % STROOPS_PER_UNIT)
+    .toString()
+    .padStart(7, "0")
+    .replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
 app.get(
   "/api/balances",
   authenticate,
@@ -682,6 +700,7 @@ app.get(
         balances: [],
         totalUsd: 0,
         hasUnpricedBalances: false,
+        pricing: { stale: false, retryAfterMs: null },
       });
       return;
     }
@@ -696,18 +715,32 @@ app.get(
         balances: [],
         totalUsd: 0,
         hasUnpricedBalances: false,
+        pricing: { stale: false, retryAfterMs: null },
       });
       return;
     }
     if (!response.ok) {
       res
         .status(502)
-        .json({ error: "Stellar balance service is temporarily unavailable" });
+        .json({ error: "Balance service is temporarily unavailable" });
       return;
     }
     const account = (await response.json()) as {
       balances?: Array<Record<string, string>>;
+      subentry_count?: number;
+      num_sponsoring?: number;
+      num_sponsored?: number;
     };
+    const reserveEntries = Math.max(
+      2,
+      2 +
+        Math.max(0, Math.trunc(Number(account.subentry_count ?? 0))) +
+        Math.max(0, Math.trunc(Number(account.num_sponsoring ?? 0))) -
+        Math.max(0, Math.trunc(Number(account.num_sponsored ?? 0))),
+    );
+    const nativeReserve = formatStroops(
+      BigInt(reserveEntries) * BASE_RESERVE_STROOPS,
+    );
 
     const parsed = (account.balances ?? [])
       .map((balance) => {
@@ -726,7 +759,7 @@ app.get(
           issuer,
           amount,
           asset: isNative ? "XLM" : `${code}:${issuer ?? ""}`,
-          name: isNative ? "Stellar Lumens" : STELLAR_ASSET_NAMES[code] ?? code,
+          name: isNative ? "Lumens" : STELLAR_ASSET_NAMES[code] ?? code,
           priceKey: usdPriceKey(code, issuer),
         };
       })
@@ -744,10 +777,22 @@ app.get(
         .filter((key): key is string => Boolean(key)),
     );
 
+    let hasStalePrice = false;
+    let priceRetryAfterMs: number | null = null;
+
     const balances = parsed.map((balance) => {
+      const resolved = balance.priceKey
+        ? quotes.get(balance.priceKey)
+        : undefined;
       const quote =
-        (balance.priceKey ? quotes.get(balance.priceKey) ?? null : null) ??
-        stablecoinUsdFallback(balance.code, balance.issuer);
+        resolved?.quote ?? stablecoinUsdFallback(balance.code, balance.issuer);
+      if (resolved?.stale) hasStalePrice = true;
+      if (resolved?.retryAfterMs != null) {
+        priceRetryAfterMs =
+          priceRetryAfterMs === null
+            ? resolved.retryAfterMs
+            : Math.min(priceRetryAfterMs, resolved.retryAfterMs);
+      }
       const numericAmount = Number(balance.amount);
       const valueUsd = quote
         ? roundUsd(numericAmount * quote.priceUsd)
@@ -769,12 +814,17 @@ app.get(
       address,
       accountExists: true,
       balances,
+      nativeReserve,
       totalUsd: roundUsd(
         balances.reduce((sum, balance) => sum + (balance.valueUsd ?? 0), 0),
       ),
       hasUnpricedBalances: balances.some(
         (balance) => balance.valueUsd === null,
       ),
+      pricing: {
+        stale: hasStalePrice,
+        retryAfterMs: priceRetryAfterMs,
+      },
     });
   },
 );
@@ -881,16 +931,16 @@ async function reconcileDeposits(
   }
 }
 
-app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
-  if (!chainEnabled) {
-    res.json({ synced: false, deposits: [] });
-    return;
-  }
-  const user = req.privyUser!;
-  const idToken = req.header("privy-id-token")!;
-  const { identities, address } = userContext(user);
-  const result = await pool.query(
-    `SELECT d.deposit_id::text,
+type InboxFilter = "all" | "unclaimed" | "window-ended";
+const INBOX_FILTERS = new Set<InboxFilter>([
+  "all",
+  "unclaimed",
+  "window-ended",
+]);
+const INBOX_MAX_PAGE_SIZE = 100;
+const INBOX_CLAIMABLE_LIMIT = 100;
+
+const INBOX_SELECT_COLUMNS = `d.deposit_id::text,
             BTRIM(d.identity_hash) AS identity_hash,
             (SELECT i.identity_type
                FROM linked_identity_hashes i
@@ -907,20 +957,51 @@ app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
             d.refund_window::text,
             d.fee_bps,
             d.consumed,
-            d.status
+            d.status`;
+
+function parseInboxPageParam(
+  value: unknown,
+  fallback: number,
+  max: number,
+): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) return null;
+  return parsed;
+}
+
+async function readInboxCounts(userId: string): Promise<{
+  all: number;
+  unclaimed: number;
+  windowEnded: number;
+}> {
+  const result = await pool.query(
+    `SELECT COUNT(*)::int AS all_count,
+            COUNT(*) FILTER (WHERE NOT d.consumed)::int AS unclaimed_count,
+            COUNT(*) FILTER (
+              WHERE NOT d.consumed
+                AND d.funded_at + d.refund_window < $2::bigint
+            )::int AS window_ended_count
        FROM indexed_deposits d
       WHERE EXISTS (
         SELECT 1 FROM linked_identity_hashes i
          WHERE i.privy_user_id = $1
            AND BTRIM(i.identity_hash) = BTRIM(d.identity_hash)
-      )
-      ORDER BY d.funded_at DESC
-      LIMIT 100`,
-    [user.id],
+      )`,
+    [userId, nowSeconds()],
   );
-  const rows = result.rows as Array<Record<string, unknown>>;
-  await reconcileDeposits(rows);
+  const row = (result.rows[0] ?? {}) as Record<string, unknown>;
+  return {
+    all: Number(row.all_count ?? 0),
+    unclaimed: Number(row.unclaimed_count ?? 0),
+    windowEnded: Number(row.window_ended_count ?? 0),
+  };
+}
 
+async function serializeInboxRows(
+  rows: Array<Record<string, unknown>>,
+): Promise<Array<ReturnType<typeof serializeDeposit>>> {
   const tokens = Array.from(
     new Set(rows.map((row) => String(row.token_address ?? ""))),
   );
@@ -934,8 +1015,7 @@ app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
       metadata.set(token, await getTokenMetadataCached(token));
     }),
   );
-
-  const deposits = rows.map((row) => {
+  return rows.map((row) => {
     const token = metadata.get(String(row.token_address ?? ""));
     return serializeDeposit({
       ...row,
@@ -944,29 +1024,178 @@ app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
       claimable: Boolean(row.claimable) && !row.consumed,
     });
   });
+}
 
-  if (address) {
-    const byHash = new Map(
-      identities.map((identity) => [identity.hash, identity]),
-    );
-    const warmed = new Set<string>();
-    for (const deposit of deposits) {
-      if (deposit.consumed || !deposit.claimable) continue;
-      const identity = byHash.get(deposit.identity_hash);
-      if (!identity || warmed.has(identity.hash)) continue;
-      warmed.add(identity.hash);
-      warmIdentityProof({
-        userId: user.id,
-        identity,
-        wallet: address,
-        jwt: idToken,
-        verifier: deposit.verifier_address || undefined,
-      });
-    }
+function warmInboxProofs(
+  deposits: Array<{
+    identity_hash: string;
+    verifier_address: string;
+    consumed: boolean;
+    claimable: boolean;
+  }>,
+  identities: LinkedIdentity[],
+  address: string | null,
+  userId: string,
+  idToken: string,
+) {
+  if (!address) return;
+  const byHash = new Map(
+    identities.map((identity) => [identity.hash, identity]),
+  );
+  const warmed = new Set<string>();
+  for (const deposit of deposits) {
+    if (deposit.consumed || !deposit.claimable) continue;
+    const identity = byHash.get(deposit.identity_hash);
+    if (!identity || warmed.has(identity.hash)) continue;
+    warmed.add(identity.hash);
+    warmIdentityProof({
+      userId,
+      identity,
+      wallet: address,
+      jwt: idToken,
+      verifier: deposit.verifier_address || undefined,
+    });
+  }
+}
+
+app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
+  const rawFilter = req.query.filter;
+  const filter =
+    typeof rawFilter === "string" ? rawFilter : rawFilter === undefined ? "all" : "";
+  if (!INBOX_FILTERS.has(filter as InboxFilter)) {
+    res.status(400).json({ error: "invalid inbox filter" });
+    return;
+  }
+  const page = parseInboxPageParam(req.query.page, 1, 100_000);
+  const pageSize = parseInboxPageParam(
+    req.query.pageSize,
+    20,
+    INBOX_MAX_PAGE_SIZE,
+  );
+  if (page === null || pageSize === null) {
+    res.status(400).json({ error: "invalid inbox pagination" });
+    return;
+  }
+  if (!chainEnabled) {
+    res.json({
+      synced: false,
+      deposits: [],
+      counts: { all: 0, unclaimed: 0, windowEnded: 0 },
+      pagination: { page: 1, pageSize, total: 0, pageCount: 1 },
+    });
+    return;
+  }
+  const user = req.privyUser!;
+  const idToken = req.header("privy-id-token")!;
+  const { identities, address } = userContext(user);
+  const inboxFilter = filter as InboxFilter;
+
+  let counts = await readInboxCounts(user.id);
+  const totalFor = (value: typeof counts) =>
+    inboxFilter === "unclaimed"
+      ? value.unclaimed
+      : inboxFilter === "window-ended"
+        ? value.windowEnded
+        : value.all;
+  let total = totalFor(counts);
+  let pageCount = Math.max(1, Math.ceil(total / pageSize));
+  let currentPage = Math.min(page, pageCount);
+  const pageSql = `SELECT ${INBOX_SELECT_COLUMNS}
+       FROM indexed_deposits d
+      WHERE EXISTS (
+        SELECT 1 FROM linked_identity_hashes i
+         WHERE i.privy_user_id = $1
+           AND BTRIM(i.identity_hash) = BTRIM(d.identity_hash)
+      )
+        AND (
+          $3::text = 'all'
+          OR ($3::text = 'unclaimed' AND NOT d.consumed)
+          OR (
+            $3::text = 'window-ended'
+            AND NOT d.consumed
+            AND d.funded_at + d.refund_window < $2::bigint
+          )
+        )
+      ORDER BY d.funded_at DESC, d.deposit_id DESC
+      LIMIT $4 OFFSET $5`;
+  const loadRows = async (targetPage: number) => {
+    const result = await pool.query(pageSql, [
+      user.id,
+      nowSeconds(),
+      inboxFilter,
+      pageSize,
+      (targetPage - 1) * pageSize,
+    ]);
+    return result.rows as Array<Record<string, unknown>>;
+  };
+  let rows = await loadRows(currentPage);
+  await reconcileDeposits(rows);
+
+  const finalCounts = await readInboxCounts(user.id);
+  const finalTotal = totalFor(finalCounts);
+  const finalPageCount = Math.max(1, Math.ceil(finalTotal / pageSize));
+  if (finalPageCount < currentPage) {
+    currentPage = finalPageCount;
+    rows = await loadRows(currentPage);
+    await reconcileDeposits(rows);
+    counts = await readInboxCounts(user.id);
+    total = totalFor(counts);
+    pageCount = Math.max(1, Math.ceil(total / pageSize));
+  } else {
+    counts = finalCounts;
+    total = finalTotal;
+    pageCount = finalPageCount;
   }
 
-  res.json({ synced: true, deposits });
+  const deposits = await serializeInboxRows(rows);
+  warmInboxProofs(deposits, identities, address, user.id, idToken);
+
+  res.json({
+    synced: true,
+    deposits,
+    counts,
+    pagination: {
+      page: currentPage,
+      pageSize,
+      total,
+      pageCount,
+    },
+  });
 });
+
+app.get(
+  "/api/inbox/claimable",
+  authenticate,
+  async (req: AuthenticatedRequest, res) => {
+    if (!chainEnabled) {
+      res.json({ synced: false, deposits: [] });
+      return;
+    }
+    const user = req.privyUser!;
+    const idToken = req.header("privy-id-token")!;
+    const { identities, address } = userContext(user);
+    const result = await pool.query(
+      `SELECT ${INBOX_SELECT_COLUMNS}
+         FROM indexed_deposits d
+        WHERE NOT d.consumed
+          AND EXISTS (
+            SELECT 1 FROM linked_identity_hashes i
+             WHERE i.privy_user_id = $1
+               AND BTRIM(i.identity_hash) = BTRIM(d.identity_hash)
+          )
+        ORDER BY d.funded_at DESC, d.deposit_id DESC
+        LIMIT ${INBOX_CLAIMABLE_LIMIT}`,
+      [user.id],
+    );
+    const rows = result.rows as Array<Record<string, unknown>>;
+    await reconcileDeposits(rows);
+    const deposits = (await serializeInboxRows(rows)).filter(
+      (deposit) => !deposit.consumed && deposit.claimable,
+    );
+    warmInboxProofs(deposits, identities, address, user.id, idToken);
+    res.json({ synced: true, deposits });
+  },
+);
 
 function amountToStroops(value: string): string {
   const clean = value.trim();
@@ -1297,7 +1526,7 @@ app.post(
     const idToken = req.header("privy-id-token")!;
     const { identities, address } = userContext(user);
     if (!address) {
-      res.status(400).json({ error: "Create a Stellar wallet first." });
+      res.status(400).json({ error: "Create a wallet first." });
       return;
     }
 
@@ -1421,7 +1650,7 @@ app.post(
     const user = req.privyUser!;
     const { address } = userContext(user);
     if (!address) {
-      res.status(400).json({ error: "Create a Stellar wallet first." });
+      res.status(400).json({ error: "Create a wallet first." });
       return;
     }
 
@@ -1501,5 +1730,5 @@ setInterval(() => {
   void pruneExpiredProofs().catch(() => undefined);
 }, 5 * 60_000).unref();
 app.listen(config.port, "0.0.0.0", () =>
-  console.log(`HandlePay wallet API listening on ${config.port}`),
+  console.log(`Fliud wallet API listening on ${config.port}`),
 );

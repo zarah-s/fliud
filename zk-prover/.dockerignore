@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+.env
+.env.*
+!.env.example
+*.tgz
+test
+# inflated at startup from the committed .gz files
+circuit/fliud_identity.json
+circuit/fliud_identity.sunspot.json

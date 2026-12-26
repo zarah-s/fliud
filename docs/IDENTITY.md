@@ -1,12 +1,12 @@
-# Identity and Stellar wallet binding
+# Identity and wallet binding
 
-HandlePay uses a Privy identity token as the attested credential in the copied circuit/prover. The user signs in with a linked account; the prover verifies the Privy ES256 signature, builds a witness from the token, and generates a proof over the linked account value and linked wallet.
+Fliud uses a Privy identity token as the attested credential in the copied circuit/prover. The user signs in with a linked account; the prover verifies the Privy ES256 signature, builds a witness from the token, and generates a proof over the linked account value and linked wallet.
 
 Privy app configuration is required. The app issues the identity token and exposes the public key through JWKS. The verifier trusts only signer keys accepted in the contract/verifier config.
 
 ## Linked account mapping
 
-These are the account types and value keys used by `circuit/src/identity.nr` and `http-prover/src/identity.ts`.
+These are the account types and value keys used by `circuit/src/identity.nr` and `zk-prover/src/identity.ts`.
 
 | Circuit id | Type            | Privy `type`                                             | Value key            | Note                                                       |
 | ---------: | --------------- | -------------------------------------------------------- | -------------------- | ---------------------------------------------------------- |
@@ -22,7 +22,7 @@ These are the account types and value keys used by `circuit/src/identity.nr` and
 |          9 | tiktok_oauth    | `tiktok_oauth`                                           | `username`           | TikTok username.                                           |
 |         10 | instagram_oauth | `instagram_oauth`                                        | `username`           | Instagram username.                                        |
 |         11 | farcaster       | `farcaster`                                              | `username`           | Farcaster username.                                        |
-|         12 | wallet          | `wallet`                                                 | `address`            | Stellar public strkey (`G` + 55 base32 characters).        |
+|         12 | wallet          | `wallet`                                                 | `address`            | Wallet public address (`G` + 55 base32 characters).        |
 
 Support for a social platform depends on Privy emitting that linked-account type and value field in the identity token. The circuit does not invent fields that are absent from the token.
 
@@ -39,23 +39,23 @@ canonical handle when unambiguous, blocks when multiple discriminators match, an
 `username#0` only when no linked handle is found. The frontend uses the resolved canonical value
 for funding and re-resolves before submitting, so the deposit hash matches the proof witness.
 
-## Stellar wallet binding
+## Wallet binding
 
-The circuit accepts only Stellar public strkeys (`G` followed by 55 RFC 4648 base32 characters) in a `wallet` linked account, and rejects any other format in-circuit.
+The circuit accepts only public `G...` wallet addresses (a `G` followed by 55 RFC 4648 base32 characters) in a `wallet` linked account, and rejects any other format in-circuit.
 
-- Public input `wallet` is reserved and pinned to zero on Stellar.
-- Public output `wallet_hash` commits to the linked Stellar wallet string with the same identity hash formula and type id 12.
+- Public input `wallet` is reserved and pinned to zero.
+- Public output `wallet_hash` commits to the linked wallet address string with the same identity hash formula and type id 12.
 
-A Stellar claim binds the destination address by recomputing:
+A claim binds the destination address by recomputing:
 
 ```text
-wallet_hash = sha256("handlepay.identity.v1" || byte(12) || stellarAddressBytes)
+wallet_hash = sha256("fliud.identity.v1" || byte(12) || walletAddressBytes)
 ```
 
-The contract must compare that value to the attestation's `wallet_hash`, using the exact wallet string from the Privy token. A proof for one Stellar address must not be usable with another destination.
+The contract must compare that value to the attestation's `wallet_hash`, using the exact wallet string from the Privy token. A proof for one wallet address must not be usable with another destination.
 
-The identity hash domain prefix is `handlepay.identity.v1`. It is pinned to circuit version 4. Changing it requires a new circuit build, new proving keys, new verifier artifacts, and a new version.
+The identity hash domain prefix is `fliud.identity.v1`. It is pinned to circuit version 5. Changing it requires a new circuit build, new proving keys, new verifier artifacts, and a new version.
 
 ## Implementation status
 
-The Soroban workspace implements router, vault, policy, and Groth16 verifier contracts with deposit funding, proof refresh, claim settlement, refunds, and fee quoting. See `docs/PROOF_PATH.md` for the proof layout and `docs/PRIVY_CHECKS.md` for verifying the Privy token and signing key.
+The Soroban workspace implements router, vault, policy, batch, and Groth16 verifier contracts with deposit funding, proof refresh, claim settlement, Claim all, refunds, and fee quoting. The frontend binds each wallet to its Privy identity, automatically adds configured trustlines after activation, and claims to the bound wallet. See `docs/PROOF_PATH.md` for the proof layout and `docs/PRIVY_CHECKS.md` for verifying the Privy token and signing key.

@@ -21,6 +21,7 @@ export type AppConfig = {
   batchId: string;
   xlmSacId: string;
   autoTrustAssets: AutoTrustAsset[];
+  siteUrl: string;
 };
 
 const DEFAULT_AUTO_TRUST_ASSETS: Record<StellarNetworkName, AutoTrustAsset[]> = {
@@ -36,6 +37,7 @@ const DEFAULT_AUTO_TRUST_ASSETS: Record<StellarNetworkName, AutoTrustAsset[]> = 
       issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
     },
     {
+      // USDT0 is the network's canonical USDT asset.
       code: "USDT0",
       issuer: "GATISXX6BZ6NC7IKQBY37CJD4SOZL3CYZJWXEDG6JVIY4WBS6KXJHN6Q",
     },
@@ -124,6 +126,7 @@ export const config: AppConfig = {
     import.meta.env.VITE_AUTO_TRUST_ASSETS,
     stellarNetwork,
   ),
+  siteUrl: (import.meta.env.VITE_SITE_URL || "").trim().replace(/\/+$/, ""),
 };
 
 /** Each vault is initialized for a single identity type; fall back to the default vault. */

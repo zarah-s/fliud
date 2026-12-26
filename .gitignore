@@ -20,5 +20,5 @@ __pycache__/
 *.tsbuildinfo
 
 # prover local artifacts
-http-prover/circuit/handlepay_identity.json
-http-prover/circuit/handlepay_identity.sunspot.json
+zk-prover/circuit/fliud_identity.json
+zk-prover/circuit/fliud_identity.sunspot.json

@@ -1,4 +1,4 @@
-//! HandlePay identity circuit.
+//! Fliud identity circuit.
 //!
 //! Proves that a Privy identity token (ES256 JWT), signed by the P-256 key
 //! `(signer_x, signer_y)`, contains a linked account of a given `identity_type`
@@ -55,7 +55,7 @@ global MAX_VALUE_LEN: u32 = 128;
 /// Unix timestamps are 10 digits until the year 2286.
 global TS_DIGITS: u32 = 10;
 /// Domain-separation prefix for `identity_hash`.
-global HASH_PREFIX: [u8; 21] = "handlepay.identity.v1".as_bytes();
+global HASH_PREFIX: [u8; 17] = "fliud.identity.v1".as_bytes();
 
 // JSON fragments. Top-level claims use plain quotes; linked_accounts is a
 // JSON-encoded string inside the payload, so its quotes are escaped (`\"`).
@@ -367,7 +367,7 @@ fn prove_account<let N: u32>(
 
     // sha256(HASH_PREFIX || identity_type || normalize(value))
     let prefix_len = HASH_PREFIX.len() + 1;
-    let mut preimage: [u8; 21 + 1 + MAX_VALUE_LEN] = [0; 21 + 1 + MAX_VALUE_LEN];
+    let mut preimage: [u8; 17 + 1 + MAX_VALUE_LEN] = [0; 17 + 1 + MAX_VALUE_LEN];
     for k in 0..HASH_PREFIX.len() {
         preimage[k] = HASH_PREFIX[k];
     }

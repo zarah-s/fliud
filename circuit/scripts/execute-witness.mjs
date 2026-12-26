@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Execute a compiled Noir circuit with a Prover.toml and write the witness as .gz.
-// Uses @noir-lang/noir_js (same as http-prover) so the witness matches the canonical ACIR
+// Uses @noir-lang/noir_js (same as zk-prover) so the witness matches the canonical ACIR
 // without recompiling the circuit.
 import { readFileSync, writeFileSync } from 'fs';
 import { createRequire } from 'module';

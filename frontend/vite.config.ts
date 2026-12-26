@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 
 function seoPlugin(siteUrl: string): Plugin {
   return {
-    name: "handlepay-seo",
+    name: "fliud-seo",
     transformIndexHtml(html) {
       let next = html;
       if (siteUrl) {

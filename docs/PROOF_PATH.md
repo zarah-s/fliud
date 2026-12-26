@@ -2,19 +2,19 @@
 
 The Soroban verifier checks Sunspot/gnark Groth16 proofs over BN254 directly. The prover must be
 called with `network: 'stellar'` so it emits a raw 388-byte proof plus the serialized public witness;
-the `http-prover/circuit/vk` Barretenberg key is legacy circuit-artifact material and is not used on Stellar.
+the `zk-prover/circuit/vk` Barretenberg key is legacy circuit-artifact material and is not used by the Soroban verifier.
 
-Version 4 is Stellar-only: the reserved `wallet` public input is forced to zero and wallet
-identities must be valid Stellar `G...` strkeys. It uses the `handlepay.identity.v1` hash domain
+Version 5 pins wallet handling for this deployment: the reserved `wallet` public input is forced to zero
+and wallet identities must be valid `G...` addresses. It uses the `fliud.identity.v1` hash domain
 and the same 11 public inputs. A circuit change is a new version with a new CCS hash, proving key,
-verifying key, and `stellar/contracts/handlepay-verifier/src/verifying_key.rs`.
+verifying key, and `stellar/contracts/fliud-verifier/src/verifying_key.rs`.
 
-The identity hash domain prefix is `handlepay.identity.v1` and must match across circuit, prover, frontend, and contracts.
+The identity hash domain prefix is `fliud.identity.v1` and must match across circuit, prover, frontend, and contracts.
 
-Version 4 produces different identity and wallet hashes from version 3. Any deposits created with a
-version 3 deployment must remain claimable through that deployment or have an explicit migration;
-do not point a v4 client at v3 contracts/artifacts. The roadmap currently has no testnet deployment,
-so this version bump should happen before the first deployment.
+Version 5 changes the hash domain from earlier versions, so it produces different identity and
+wallet hashes. Deposits created with an earlier version or deployment remain claimable only through
+that deployment or an explicit migration; do not point a v5 client at old contracts or artifacts.
+The testnet deployment in `deployments/testnet.json` uses this v5 circuit and its new contract IDs.
 
 ## Artifacts
 
@@ -23,10 +23,10 @@ that reproduces that CCS hash; a mismatched `sunspot` binary must not be used.
 
 A local single-party setup was used only to generate a development key and valid fixture:
 
-- `handlepay_identity.vk`: 1680 bytes, sha256 `0x648ac5a788d8bbaff726e7a46385abcea498bb201e2ffcdc34d019a13f3f337f` (pinned as `sunspotVkSha256` in `circuit/version.json`)
-- `handlepay_identity.ccs`: sha256 `0xe66cf1d74390db3bfbc0fbea16ff4776cec775af031937aae9d7afb0a7e1c47d`
-- `handlepay_identity.proof` (sample fixture): 388 bytes, sha256 `174364d05774f3f1d99e1be2279979f17df3ec61623bbc4495bdfddfeeda0352`
-- `handlepay_identity.pw` (sample fixture): 364 bytes, sha256 `c6ad97f0b72d335d94d948f9426d1db75ee7dd63026f2dfa13e354bd416fbabf`
+- `fliud_identity.vk`: 1680 bytes, sha256 `0x5cd6e6d2e8cea6e29dad55994aa1e91c634f91db8e96dcac0f0a83e136a890b6` (pinned as `sunspotVkSha256` in `circuit/version.json`)
+- `fliud_identity.ccs`: sha256 `0xd25ea5139af7c4f5c75f28c584523184f0f6d4b5463c395231e6814d4c9e050c`
+- `sample-proof.proof` (sample fixture): 388 bytes, sha256 `52b1bc50a62aa252a41644c365d2e7dfc0edd2ab9d76ef51bda7db4dbed40c90`
+- `sample-proof.pw` (sample fixture): 364 bytes, sha256 `e74d39719e152a38c5b599cc5df3ba1bd0bd5a2bd0c1b50a79c9056de328fba5`
 
 Production requires a ceremony-generated key and a circuit-version hash recorded in the prover,
 SDK, and contract. The current embedded key is development-only.
@@ -80,8 +80,8 @@ The commitment proof of knowledge is:
 e(commitment, G^(-sigma)) * e(commitmentPok, G) = 1
 ```
 
-The Soroban implementation lives in `stellar/contracts/handlepay-verifier/src/lib.rs`; the key
-constants are generated into `stellar/contracts/handlepay-verifier/src/verifying_key.rs`. The
+The Soroban implementation lives in `stellar/contracts/fliud-verifier/src/lib.rs`; the key
+constants are generated into `stellar/contracts/fliud-verifier/src/verifying_key.rs`. The
 contract enforces field canonicality, half-width public inputs, layout lengths, point validity via
 the host BN254 host functions, and both pairing checks before returning a decoded `Attestation`.
 

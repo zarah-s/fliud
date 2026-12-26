@@ -13,7 +13,12 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { config, type AutoTrustAsset } from '../config';
-import { normalizeIdentityValue, type DepositRecord, type IdentityTypeName } from './types';
+import {
+  isValidStellarPublicKey,
+  normalizeIdentityValue,
+  type DepositRecord,
+  type IdentityTypeName,
+} from './types';
 
 export const server = new rpc.Server(config.rpcUrl, { allowHttp: config.rpcUrl.startsWith('http://') });
 
@@ -66,7 +71,7 @@ export function parsePositiveAmount(raw: string): bigint {
   const value = raw.trim();
   if (!/^\d+(\.\d+)?$/.test(value)) throw new Error('Amount must be a positive decimal number.');
   const [whole, frac = ''] = value.split('.');
-  if (frac.length > 7) throw new Error('Stellar token amounts support at most 7 decimal places.');
+  if (frac.length > 7) throw new Error('Token amounts support at most 7 decimal places.');
   const stroops = BigInt(whole) * 10_000_000n + BigInt((frac + '0000000').slice(0, 7));
   if (stroops <= 0n) throw new Error('Amount must be greater than zero.');
   return stroops;
@@ -80,7 +85,7 @@ export function formatAmount(stroops: bigint): string {
   return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
 }
 
-export const MIN_REFUND_WINDOW_SECONDS = 60n;
+export const MIN_REFUND_WINDOW_SECONDS = 24n * 60n * 60n;
 export const MAX_REFUND_WINDOW_SECONDS = 30n * 24n * 60n * 60n;
 export const DEFAULT_REFUND_WINDOW_SECONDS = 7n * 24n * 60n * 60n;
 
@@ -107,6 +112,34 @@ export function grossForNetAmount(netStroops: bigint, feeBps: number): bigint {
   return gross;
 }
 
+/** Largest recipient amount that can be funded from the full gross balance. */
+export function maxNetForGrossAmount(grossStroops: bigint, feeBps: number): bigint {
+  if (grossStroops <= 0n) return 0n;
+  const fee = feeForAmount(grossStroops, feeBps);
+  return grossStroops > fee ? grossStroops - fee : 0n;
+}
+
+/** Polls Horizon until a newly activated account is indexed for balance reads. */
+export async function waitForHorizonAccount(
+  publicKey: string,
+  timeoutMs = 12_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const response = await fetch(
+        `${config.horizonUrl}/accounts/${encodeURIComponent(publicKey)}`,
+      );
+      if (response.ok) return true;
+      if (response.status !== 404 && response.status < 500) return false;
+    } catch {
+      // Retry transient network failures while activation propagates.
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+  }
+}
+
 /** Activates an unfunded testnet wallet via Friendbot before it becomes a tx source. */
 export async function ensureAccountForTransaction(publicKey: string): Promise<boolean> {
   try {
@@ -118,7 +151,7 @@ export async function ensureAccountForTransaction(publicKey: string): Promise<bo
   }
   if (config.stellarNetwork !== 'testnet') {
     throw new Error(
-      'Your Stellar wallet needs a small XLM balance to activate before it can send or claim. Add XLM to the account, then try again.',
+      'Your wallet needs a small XLM balance to activate before it can send or claim. Add XLM to the account, then try again.',
     );
   }
   const response = await fetch(
@@ -131,6 +164,7 @@ export async function ensureAccountForTransaction(publicKey: string): Promise<bo
     await new Promise((resolve) => setTimeout(resolve, 1000));
     try {
       await server.getAccount(publicKey);
+      await waitForHorizonAccount(publicKey);
       return true;
     } catch {
       // Friendbot usually creates the account within a couple of seconds.
@@ -139,6 +173,44 @@ export async function ensureAccountForTransaction(publicKey: string): Promise<bo
   throw new Error(
     'Your wallet activation is taking longer than expected. Try again in a moment.',
   );
+}
+
+/** Returns issued token contract IDs the fee recipient account cannot hold. */
+export async function getUnsupportedFeeRecipientTokens(
+  feeRecipient: string,
+  tokenAddresses: string[],
+): Promise<string[]> {
+  const unique = Array.from(new Set(tokenAddresses.filter(Boolean)));
+  if (!unique.length || !isValidStellarPublicKey(feeRecipient)) return [];
+  const nativeSacId =
+    config.xlmSacId || Asset.native().contractId(networkPassphrase());
+  const issued = unique.filter((token) => token !== nativeSacId);
+  if (!issued.length) return [];
+  const response = await fetch(
+    `${config.horizonUrl}/accounts/${encodeURIComponent(feeRecipient)}`,
+  );
+  if (!response.ok) {
+    throw new Error(
+      'Could not verify the Claim all fee recipient right now. Try again in a moment.',
+    );
+  }
+  const account = (await response.json()) as {
+    balances?: Array<Record<string, unknown>>;
+  };
+  const supported = new Set<string>([nativeSacId]);
+  for (const balance of account.balances ?? []) {
+    if (balance.asset_type === 'native') continue;
+    const code = typeof balance.asset_code === 'string' ? balance.asset_code : '';
+    const issuer =
+      typeof balance.asset_issuer === 'string' ? balance.asset_issuer : '';
+    if (!code || !issuer) continue;
+    try {
+      supported.add(new Asset(code, issuer).contractId(networkPassphrase()));
+    } catch {
+      // Ignore malformed balance entries from external responses.
+    }
+  }
+  return issued.filter((token) => !supported.has(token));
 }
 
 function requireContractId(id: string, label: string): string {
@@ -283,8 +355,8 @@ export async function submitClassicTransaction(
     ) {
       throw new Error(
         action === 'trustline'
-          ? 'Could not add the asset trustline: not enough XLM for the Stellar account reserve.'
-          : 'Payment failed: insufficient spendable balance. Stellar keeps a small XLM reserve in your account.',
+          ? 'Could not add the asset trustline: not enough XLM for the account reserve.'
+          : 'Payment failed: insufficient spendable balance. A small XLM reserve is kept in your account.',
       );
     }
     if (
@@ -324,7 +396,7 @@ export async function sendSignedTransaction(signedTxXdr: string): Promise<rpc.Ap
   const tx = TransactionBuilder.fromXDR(signedTxXdr, networkPassphrase());
   const send = await server.sendTransaction(tx);
   if (send.status === 'ERROR') {
-    throw new Error('Stellar rejected the transaction. Refresh the page and try again.');
+    throw new Error('The network rejected the transaction. Refresh the page and try again.');
   }
 
   const hash = send.hash;
@@ -332,7 +404,7 @@ export async function sendSignedTransaction(signedTxXdr: string): Promise<rpc.Ap
     const result = await server.getTransaction(hash);
     if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) return result;
     if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
-      throw new Error('The Stellar transaction failed. No funds were moved.');
+      throw new Error('The transaction failed. No funds were moved.');
     }
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
@@ -456,7 +528,7 @@ export function setReadOnlyPublicKey(publicKey: string) {
   readOnlyPublicKey = publicKey;
 }
 async function requiredPublicKey(): Promise<string> {
-  if (!readOnlyPublicKey) throw new Error('Connect a Stellar wallet first.');
+  if (!readOnlyPublicKey) throw new Error('Connect a wallet first.');
   return readOnlyPublicKey;
 }
 

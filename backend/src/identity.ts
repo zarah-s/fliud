@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-const DOMAIN = Buffer.from("handlepay.identity.v1", "utf8");
+const DOMAIN = Buffer.from("fliud.identity.v1", "utf8");
 
 const identityTypes = [
   {

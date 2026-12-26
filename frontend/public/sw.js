@@ -1,4 +1,4 @@
-const CACHE = "handlepay-shell-v5";
+const CACHE = "fliud-shell-v5";
 const SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -10,7 +10,7 @@ const SHELL = [
   "/icon-512.png?v=2",
   "/icon-maskable-192.png?v=2",
   "/icon-maskable-512.png?v=2",
-  "/handlepay-logo.png?v=2",
+  "/fliud-logo.png?v=2",
 ];
 const SHELL_PATHS = new Set(SHELL.map((entry) => entry.split("?")[0]));
 

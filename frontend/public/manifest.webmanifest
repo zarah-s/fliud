@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "HandlePay Identity Wallet",
-  "short_name": "HandlePay",
-  "description": "Receive and claim Stellar payments sent to your linked identities.",
+  "name": "Fliud Identity Wallet",
+  "short_name": "Fliud",
+  "description": "Receive and claim payments sent to your linked identities.",
   "lang": "en",
   "dir": "ltr",
   "start_url": "/",

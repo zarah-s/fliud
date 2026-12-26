@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build the Sunspot/Groth16 proving and verifying keys for the HandlePay circuit, for one environment:
+# Build the Sunspot/Groth16 proving and verifying keys for the Fliud circuit, for one environment:
 #
 #   sunspot-build.sh sandbox      keys from `sunspot setup` (single party, NOT a trusted setup):
 #                                 development and test only
 #   sunspot-build.sh production   keys from the phase-2 ceremony (sunspot-ceremony.sh), which must
-#                                 have produced target/sunspot/production/handlepay_identity.{pk,vk}
+#                                 have produced target/sunspot/production/fliud_identity.{pk,vk}
 #
 # Steps, each skipped when its output is newer than its inputs:
 #   1. nargo compile with the Noir release Sunspot reads (NARGO_SUNSPOT, 1.0.0-beta.22), in a staging
@@ -12,8 +12,8 @@
 #   2. sunspot compile: ACIR -> gnark R1CS (.ccs); shared by both environments
 #   3. keys: sandbox -> sunspot setup; production -> require the ceremony's keys
 #
-# Output: circuit/target/sunspot/handlepay_identity.{json,ccs} and
-#         circuit/target/sunspot/<environment>/handlepay_identity.{pk,vk}
+# Output: circuit/target/sunspot/fliud_identity.{json,ccs} and
+#         circuit/target/sunspot/<environment>/fliud_identity.{pk,vk}
 #
 # Needs `source .tools/env.sh` (circuit/scripts/sunspot-install.sh).
 set -euo pipefail
@@ -28,10 +28,10 @@ for arg in "$@"; do
 done
 
 CIRCUIT=$(cd "$(dirname "$0")/.." && pwd)
-NAME=handlepay_identity
+NAME=fliud_identity
 OUT=$CIRCUIT/target/sunspot
 ENV_OUT=$OUT/$ENVIRONMENT
-STAGE=${HANDLEPAY_TOOLS_DIR:-$CIRCUIT/../.tools}/stage/$NAME
+STAGE=${FLIUD_TOOLS_DIR:-$CIRCUIT/../.tools}/stage/$NAME
 : "${NARGO_SUNSPOT:?source .tools/env.sh first (circuit/scripts/sunspot-install.sh)}"
 : "${SUNSPOT_BIN:?source .tools/env.sh first}"
 
@@ -95,7 +95,7 @@ cat <<EOF
 $ENVIRONMENT Sunspot keys
   verifying key  : $ENV_OUT/$NAME.vk
   vk sha256      : 0x$vk_hash   (circuit/version.json vkSha256)
-  proving key    : $ENV_OUT/$NAME.pk (SUNSPOT_PK_PATH for http-prover, with
+  proving key    : $ENV_OUT/$NAME.pk (SUNSPOT_PK_PATH for zk-prover, with
                    SUNSPOT_CCS_PATH=$OUT/$NAME.ccs and SUNSPOT_ACIR_PATH=$OUT/$NAME.json)
 
 Next: put these hashes in circuit/version.json and regenerate the Soroban verifier constants.
