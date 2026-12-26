@@ -1,9 +1,10 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   getIdentityToken,
   useIdentityToken,
   useLinkAccount,
+  useModalStatus,
   usePrivy,
   useUnlinkEmail,
   useUnlinkFarcaster,
@@ -35,10 +36,16 @@ import type {
 import { decodeQrImageFile, makeQrDataUrl } from './lib/qr';
 import {
   buildPaymentLink,
+  clearPendingPaymentLink,
   parsePaymentUrl,
-  readInitialPaymentLink,
+  readInitialLaunchLink,
 } from './lib/paymentLinks';
-import type { ParsedPaymentLink } from './lib/paymentLinks';
+import type { ParsedLaunchLink, ParsedPaymentLink } from './lib/paymentLinks';
+import {
+  cleanupOAuthHistory,
+  clearOAuthHistoryMarkers,
+  markOAuthHistoryBaseline,
+} from './lib/oauthHistory';
 import {
   IDENTITY_TYPES,
   displayIdentityValue,
@@ -61,8 +68,10 @@ import {
   feeForAmount,
   formatAmount,
   getMissingTrustlines,
+  getUnsupportedFeeRecipientTokens,
   grossForNetAmount,
   MAX_REFUND_WINDOW_SECONDS,
+  maxNetForGrossAmount,
   MIN_REFUND_WINDOW_SECONDS,
   networkPassphrase,
   parsePositiveAmount,
@@ -78,6 +87,7 @@ import {
   getRecipientPreview,
   getWalletActivity,
   getWalletBalances,
+  getWalletClaimableInbox,
   getWalletInbox,
   getWalletProfile,
   prepareClaim,
@@ -87,18 +97,21 @@ import {
 import type {
   FeePolicy,
   InboxDeposit,
+  InboxFilter,
   LinkedIdentityView,
   RecipientPreview,
   WalletActivity,
   WalletBalance,
   WalletBalances,
   WalletInbox,
+  WalletInboxCounts,
+  WalletInboxPagination,
   WalletProfile,
 } from './lib/walletApi';
 
 const NAV_ITEMS = [
   { id: 'home', label: 'Home', icon: 'home' },
-  { id: 'portfolio', label: 'Portfolio', icon: 'portfolio' },
+  { id: 'portfolio', label: 'Transactions', icon: 'transactions' },
   { id: 'inbox', label: 'Inbox', icon: 'inbox' },
   { id: 'send', label: 'Send', icon: 'send' },
   { id: 'receive', label: 'Receive', icon: 'receive' },
@@ -109,15 +122,86 @@ const NAV_ITEMS = [
 const HIDDEN_AMOUNT = '••••••';
 const SEND_HOLD_MS = 2000;
 const SEND_HOLD_SECONDS = SEND_HOLD_MS / 1000;
-const IDLE_LOCK_MS = 10 * 60 * 1000;
+const DEFAULT_IDLE_LOCK_MINUTES = 10;
+const IDLE_LOCK_MINUTES_STORAGE_KEY = 'fliud-idle-lock-minutes';
+const SECTION_STORAGE_KEY = 'fliud-active-section-v1';
+const IDLE_LOCK_OPTIONS = [1, 5, 10, 15, 30, 60] as const;
 const PORTFOLIO_PAGE_SIZE = 8;
 const INBOX_PAGE_SIZE = 6;
 
+function readIdleLockMinutes() {
+  try {
+    const stored = Number(localStorage.getItem(IDLE_LOCK_MINUTES_STORAGE_KEY));
+    if ((IDLE_LOCK_OPTIONS as readonly number[]).includes(stored)) return stored;
+  } catch {
+    // Fall back to the default when storage is unavailable.
+  }
+  return DEFAULT_IDLE_LOCK_MINUTES;
+}
+
+function writeIdleLockMinutes(minutes: number) {
+  try {
+    localStorage.setItem(IDLE_LOCK_MINUTES_STORAGE_KEY, String(minutes));
+  } catch {
+    // Preference stays in memory when storage is unavailable.
+  }
+}
+
+function formatIdleLockDuration(minutes: number) {
+  if (minutes === 60) return '1 hour';
+  return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+}
+
 type Section = (typeof NAV_ITEMS)[number]['id'];
+
+function readStoredSection(): Section {
+  try {
+    const stored = localStorage.getItem(SECTION_STORAGE_KEY);
+    if (stored && NAV_ITEMS.some((item) => item.id === stored)) {
+      return stored as Section;
+    }
+  } catch {
+    // Fall back to Home when storage is unavailable.
+  }
+  return 'home';
+}
+
+function writeStoredSection(section: Section) {
+  try {
+    localStorage.setItem(SECTION_STORAGE_KEY, section);
+  } catch {
+    // Navigation still works in memory when storage is unavailable.
+  }
+}
+
+function clearStoredSection() {
+  try {
+    localStorage.removeItem(SECTION_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function useSingleFlight() {
+  const lock = useRef(false);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  async function run<T>(key: string, action: () => Promise<T> | T): Promise<T | undefined> {
+    if (lock.current) return undefined;
+    lock.current = true;
+    setActiveKey(key);
+    try {
+      return await action();
+    } finally {
+      lock.current = false;
+      setActiveKey(null);
+    }
+  }
+  return { activeKey, run };
+}
 type ExpiryPreset = '1d' | '3d' | '7d' | '14d' | '30d' | 'custom';
 type IconName =
   | 'home'
-  | 'portfolio'
+  | 'transactions'
   | 'inbox'
   | 'send'
   | 'receive'
@@ -134,7 +218,6 @@ type IconName =
   | 'shield'
   | 'chevron'
   | 'plus'
-  | 'spark'
   | 'download'
   | 'eye'
   | 'eyeOff'
@@ -163,13 +246,13 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
           <path d="M9.5 21v-6h5v6" />
         </svg>
       );
-    case 'portfolio':
+    case 'transactions':
       return (
         <svg {...props}>
-          <path d="M4 20V11" />
-          <path d="M10 20V5" />
-          <path d="M16 20v-6" />
-          <path d="M3 20h18" />
+          <path d="M5.5 4.5h13v15.8l-2.6-1.7-2.6 1.7-2.6-1.7-2.6 1.7-2.6-1.7V4.5Z" />
+          <path d="M8.5 8.5h7" />
+          <path d="M8.5 12h7" />
+          <path d="M8.5 15.5h4" />
         </svg>
       );
     case 'download':
@@ -296,12 +379,6 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
           <path d="M12 5v14M5 12h14" />
         </svg>
       );
-    case 'spark':
-      return (
-        <svg {...props}>
-          <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
-        </svg>
-      );
     case 'eye':
       return (
         <svg {...props}>
@@ -353,6 +430,117 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
     default:
       return null;
   }
+}
+
+function NavIcon({ name, size = 21 }: { name: IconName; size?: number }) {
+  const props = {
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.85,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  switch (name) {
+    case 'home':
+      return (
+        <svg {...props}>
+          <path d="M4 10.7 12 4l8 6.7V19a1.7 1.7 0 0 1-1.7 1.7H5.7A1.7 1.7 0 0 1 4 19v-8.3Z" />
+          <path d="M9.3 20.7v-5.5a1 1 0 0 1 1-1h3.4a1 1 0 0 1 1 1v5.5" />
+        </svg>
+      );
+    case 'transactions':
+      return (
+        <svg {...props}>
+          <path d="M5.5 4.5h13v15.8l-2.6-1.7-2.6 1.7-2.6-1.7-2.6 1.7-2.6-1.7V4.5Z" />
+          <path d="M8.5 8.5h7" />
+          <path d="M8.5 12h7" />
+          <path d="M8.5 15.5h4" />
+        </svg>
+      );
+    case 'inbox':
+      return (
+        <svg {...props}>
+          <rect x="4" y="4.5" width="16" height="15" rx="3.2" />
+          <path d="M4 13.2h4l1.4 2.4h5.2l1.4-2.4h4" />
+        </svg>
+      );
+    case 'send':
+      return (
+        <svg {...props}>
+          <path d="M20.4 3.6 3.6 10.1l6.5 3.8 3.8 6.5 6.5-16.8Z" />
+          <path d="m10.1 13.9 4.6-4.6" />
+        </svg>
+      );
+    case 'receive':
+      return (
+        <svg {...props}>
+          <path d="M12 3.8v10.8" />
+          <path d="m7.9 10.8 4.1 4.1 4.1-4.1" />
+          <path d="M4.7 16.8v1.2a2.3 2.3 0 0 0 2.3 2.3h10a2.3 2.3 0 0 0 2.3-2.3v-1.2" />
+        </svg>
+      );
+    case 'swap':
+      return (
+        <svg {...props}>
+          <path d="M4 8h14" />
+          <path d="m14 4 4 4-4 4" />
+          <path d="M20 16H6" />
+          <path d="m10 12-4 4 4 4" />
+        </svg>
+      );
+    case 'profile':
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="8.1" r="3.7" />
+          <path d="M4.8 20.3c.7-3.7 3.6-5.6 7.2-5.6s6.5 1.9 7.2 5.6" />
+        </svg>
+      );
+    default:
+      return null;
+  }
+}
+
+type StatusTone = 'success' | 'warning' | 'error';
+
+function StatusIcon({ status }: { status: StatusTone }) {
+  const props = {
+    width: 15,
+    height: 15,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.8,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  if (status === 'success') {
+    return (
+      <svg {...props}>
+        <circle cx="12" cy="12" r="9" />
+        <path d="m8 12.2 2.7 2.7 5.4-5.6" />
+      </svg>
+    );
+  }
+  if (status === 'warning') {
+    return (
+      <svg {...props}>
+        <path d="M12 3.8 21 20H3L12 3.8Z" />
+        <path d="M12 9.2v4.8" />
+        <path d="M12 17.2h.01" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m9 9 6 6M15 9l-6 6" />
+    </svg>
+  );
 }
 
 function shortAddress(address: string | null | undefined) {
@@ -592,18 +780,11 @@ function ProviderLogo({ type, size = 18 }: { type: string; size?: number }) {
     height: size,
     viewBox: '0 0 24 24',
     'aria-hidden': true as const,
-    className: 'provider-svg',
+    className: `provider-svg provider-color-${type}`,
   };
   switch (type) {
     case 'google_oauth':
-      return (
-        <svg {...svgProps} fill="currentColor">
-          <path d="M21.6 12.23c0-.71-.06-1.39-.18-2.05H12v3.88h5.38a4.6 4.6 0 0 1-2 3.02v2.51h3.24c1.9-1.75 2.98-4.33 2.98-7.36z" />
-          <path d="M12 22c2.7 0 4.96-.9 6.62-2.42l-3.24-2.51c-.9.6-2.04.96-3.38.96-2.6 0-4.8-1.76-5.58-4.12H3.08v2.59A9.99 9.99 0 0 0 12 22z" />
-          <path d="M6.42 13.91A6.01 6.01 0 0 1 6.11 12c0-.66.11-1.3.31-1.91V7.5H3.08a9.99 9.99 0 0 0 0 9l3.34-2.59z" />
-          <path d="M12 5.97c1.47 0 2.79.5 3.83 1.5l2.87-2.87C16.95 2.99 14.7 2 12 2a9.99 9.99 0 0 0-8.92 5.5l3.34 2.59C7.2 7.73 9.4 5.97 12 5.97z" />
-        </svg>
-      );
+      return <GoogleBrandLogo size={size} />;
     case 'twitter_oauth':
       return (
         <svg {...svgProps} fill="currentColor">
@@ -613,7 +794,7 @@ function ProviderLogo({ type, size = 18 }: { type: string; size?: number }) {
     case 'github_oauth':
       return (
         <svg {...svgProps} fill="currentColor">
-          <path d="M12 .3A12 12 0 0 0 3.8 21.3c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.6-4-1.6-.6-1.3-1.4-1.7-1.4-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.5 4.4 18.5 4.7 18.5 4.7c.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3z" />
+          <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12z" />
         </svg>
       );
     case 'discord_oauth':
@@ -648,13 +829,16 @@ function ProviderLogo({ type, size = 18 }: { type: string; size?: number }) {
           <path d="m21 4-3.2 15.2-5.3-4-2.7 2.4.3-4.4L19 6.5 7.2 12.5 3 10.8 21 4z" />
         </svg>
       );
-    case 'tiktok_oauth':
+    case 'tiktok_oauth': {
+      const note = 'M12.53.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z';
       return (
-        <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-          <path d="M14 4v10.5a4 4 0 1 1-3-3.9" />
-          <path d="M14 4c.5 2.5 2 4 4.5 4.2" />
+        <svg {...svgProps}>
+          <path fill="#25f4ee" transform="translate(-0.9 -0.5)" d={note} />
+          <path fill="#fe2c55" transform="translate(0.9 0.5)" d={note} />
+          <path fill="currentColor" d={note} />
         </svg>
       );
+    }
     case 'instagram_oauth':
       return (
         <svg {...svgProps} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
@@ -722,14 +906,14 @@ function ProviderLogo({ type, size = 18 }: { type: string; size?: number }) {
 }
 
 function receiptShareSummary(receipt: ReceiptData | null) {
-  if (!receipt) return 'HandlePay transaction on Stellar';
+  if (!receipt) return 'Fliud transaction';
   if (receipt.overline.includes('CLAIM')) {
-    return `Claimed ${receipt.amount} with HandlePay on Stellar`;
+    return `Claimed ${receipt.amount} with Fliud`;
   }
   if (receipt.overline.includes('RECEIVED')) {
-    return `Received ${receipt.amount} with HandlePay on Stellar`;
+    return `Received ${receipt.amount} with Fliud`;
   }
-  return `Sent ${receipt.amount} with HandlePay on Stellar`;
+  return `Sent ${receipt.amount} with Fliud`;
 }
 
 function socialShareTargets(title: string, text: string, url: string) {
@@ -785,6 +969,7 @@ function SocialShareButton({
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const flight = useSingleFlight();
   const targets = socialShareTargets(title, text, url);
   const navigatorWithShare = navigator as Navigator & {
     share?: (data: ShareData) => Promise<void>;
@@ -800,27 +985,31 @@ function SocialShareButton({
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
 
-  async function copyLink() {
-    try {
-      await copyTextToClipboard(url);
-      setCopied(true);
-      onNotice?.('Link copied.');
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      onNotice?.('Could not copy the link.');
-    }
+  function copyLink() {
+    void flight.run('copy', async () => {
+      try {
+        await copyTextToClipboard(url);
+        setCopied(true);
+        onNotice?.('Link copied.');
+        window.setTimeout(() => setCopied(false), 2000);
+      } catch {
+        onNotice?.('Could not copy the link.');
+      }
+    });
   }
 
-  async function nativeShare() {
+  function nativeShare() {
     if (!navigatorWithShare.share) return;
-    try {
-      await navigatorWithShare.share({ title, text: `${text}\n${url}` });
-      setOpen(false);
-    } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        onNotice?.('Could not open the share sheet.');
+    void flight.run('share', async () => {
+      try {
+        await navigatorWithShare.share({ title, text: `${text}\n${url}` });
+        setOpen(false);
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          onNotice?.('Could not open the share sheet.');
+        }
       }
-    }
+    });
   }
 
   return (
@@ -831,7 +1020,7 @@ function SocialShareButton({
         onClick={() => setOpen(true)}
         aria-haspopup="dialog"
         aria-expanded={open}
-        disabled={disabled}
+        disabled={disabled || flight.activeKey !== null}
       >
         <Icon name="share" size={14} />
         {label}
@@ -883,19 +1072,27 @@ function SocialShareButton({
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
-                    onClick={() => void copyLink()}
+                    onClick={copyLink}
+                    disabled={flight.activeKey !== null}
+                    aria-busy={flight.activeKey === 'copy'}
                   >
                     <Icon name={copied ? 'check' : 'link'} size={14} />
-                    {copied ? 'Link copied' : 'Copy link'}
+                    {flight.activeKey === 'copy'
+                      ? 'Copying…'
+                      : copied
+                        ? 'Link copied'
+                        : 'Copy link'}
                   </button>
                   {canNativeShare ? (
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={() => void nativeShare()}
+                      onClick={nativeShare}
+                      disabled={flight.activeKey !== null}
+                      aria-busy={flight.activeKey === 'share'}
                     >
                       <Icon name="share" size={14} />
-                      More apps
+                      {flight.activeKey === 'share' ? 'Opening…' : 'More apps'}
                     </button>
                   ) : null}
                 </div>
@@ -927,10 +1124,11 @@ function IdentityStackAvatar({
   const visibleTypes =
     uniqueTypes.length > 3 ? uniqueTypes.slice(0, 2) : uniqueTypes.slice(0, 3);
   const overflowCount = uniqueTypes.length > 3 ? uniqueTypes.length - 2 : 0;
+  const badgeCount = visibleTypes.length + (overflowCount > 0 ? 1 : 0);
   return (
     <span className="avatar account-avatar" aria-hidden="true">
       {fallback}
-      <span className="identity-badge">
+      <span className={`identity-badge${badgeCount === 1 ? ' identity-badge-single' : ''}`}>
         {visibleTypes.map((type) => (
           <span className="identity-badge-item" key={type}>
             <ProviderLogo type={type} size={7} />
@@ -1031,6 +1229,15 @@ function AddressCopyMenu({
     setOpen((current) => !current);
   }
 
+  const identityTypes: string[] = [];
+  for (const option of options) {
+    if (option.type === 'wallet' || identityTypes.includes(option.type)) continue;
+    identityTypes.push(option.type);
+  }
+  const visibleIdentityTypes =
+    identityTypes.length > 4 ? identityTypes.slice(0, 3) : identityTypes.slice(0, 4);
+  const identityOverflowCount = identityTypes.length - visibleIdentityTypes.length;
+
   useEffect(
     () => () => {
       clearCloseTimer();
@@ -1085,13 +1292,30 @@ function AddressCopyMenu({
       {variant === 'balance' ? (
         <button
           type="button"
-          className="balance-address address-copy-trigger"
+          className={`balance-address address-copy-trigger${
+            identityTypes.length ? ' balance-social-trigger' : ''
+          }`}
           onClick={toggleMenu}
           aria-haspopup="menu"
           aria-expanded={open}
           title="Copy wallet address or linked username"
         >
-          {shortAddress(address)}
+          {identityTypes.length ? (
+            <span className="balance-identity-stack">
+              {visibleIdentityTypes.map((type) => (
+                <span className="balance-identity-icon" key={type}>
+                  <ProviderLogo type={type} size={13} />
+                </span>
+              ))}
+              {identityOverflowCount > 0 ? (
+                <span className="balance-identity-icon balance-identity-more">
+                  +{identityOverflowCount}
+                </span>
+              ) : null}
+            </span>
+          ) : (
+            shortAddress(address)
+          )}
           <Icon name="chevron" size={13} />
         </button>
       ) : (
@@ -1147,10 +1371,74 @@ function AddressCopyMenu({
 function formatDeadline(deposit: InboxDeposit) {
   const deadline = Number(deposit.funded_at) + Number(deposit.refund_window);
   const remaining = deadline - Math.floor(Date.now() / 1000);
-  if (remaining <= 0) return 'Refund window ended';
+  if (remaining <= 0) return 'Window ended';
+  if (remaining < 60) return `${remaining}s left`;
+  if (remaining < 3600) return `${Math.ceil(remaining / 60)}m left`;
   const days = Math.floor(remaining / 86400);
   const hours = Math.floor((remaining % 86400) / 3600);
   return days ? `${days}d ${hours}h left` : `${Math.max(1, hours)}h left`;
+}
+
+function depositWindowEnded(deposit: InboxDeposit) {
+  const fundedAt = Number(deposit.funded_at);
+  const windowSeconds = Number(deposit.refund_window);
+  if (!Number.isFinite(fundedAt) || fundedAt <= 0) return false;
+  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return false;
+  return Math.floor(Date.now() / 1000) > fundedAt + windowSeconds;
+}
+
+function normalizeWalletInbox(value: unknown): WalletInbox | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Partial<WalletInbox>;
+  if (!Array.isArray(candidate.deposits)) return null;
+  const deposits = candidate.deposits;
+  const all = deposits.length;
+  const unclaimed = deposits.filter((deposit) => !deposit.consumed).length;
+  const windowEnded = deposits.filter(
+    (deposit) => !deposit.consumed && depositWindowEnded(deposit),
+  ).length;
+  const rawCounts = candidate.counts;
+  const counts: WalletInboxCounts = {
+    all:
+      typeof rawCounts?.all === 'number' && Number.isFinite(rawCounts.all)
+        ? rawCounts.all
+        : all,
+    unclaimed:
+      typeof rawCounts?.unclaimed === 'number' && Number.isFinite(rawCounts.unclaimed)
+        ? rawCounts.unclaimed
+        : unclaimed,
+    windowEnded:
+      typeof rawCounts?.windowEnded === 'number' &&
+      Number.isFinite(rawCounts.windowEnded)
+        ? rawCounts.windowEnded
+        : windowEnded,
+  };
+  const rawPagination = candidate.pagination;
+  const pageSize =
+    typeof rawPagination?.pageSize === 'number' && rawPagination.pageSize > 0
+      ? rawPagination.pageSize
+      : INBOX_PAGE_SIZE;
+  const total =
+    typeof rawPagination?.total === 'number' && Number.isFinite(rawPagination.total)
+      ? rawPagination.total
+      : counts.all;
+  const pageCount = Math.max(
+    1,
+    typeof rawPagination?.pageCount === 'number' &&
+    Number.isFinite(rawPagination.pageCount)
+      ? rawPagination.pageCount
+      : Math.ceil(total / pageSize),
+  );
+  const page =
+    typeof rawPagination?.page === 'number' && rawPagination.page >= 1
+      ? Math.min(rawPagination.page, pageCount)
+      : 1;
+  return {
+    synced: Boolean(candidate.synced),
+    deposits,
+    counts,
+    pagination: { page, pageSize, total, pageCount },
+  };
 }
 
 function formatFeeBps(feeBps: number) {
@@ -1254,7 +1542,7 @@ function formatTokenAmount(raw: string) {
 }
 
 function formatUsd(value: number) {
-  if (!Number.isFinite(value)) return '—';
+  if (!Number.isFinite(value)) return 'N/A';
   if (value > 0 && value < 0.0001) return '<$0.0001';
   const maximumFractionDigits =
     value !== 0 && Math.abs(value) < 1 ? 4 : 2;
@@ -1324,6 +1612,12 @@ function activityAmountSign(item: WalletActivity) {
   return item.direction === 'sent' ? '−' : '+';
 }
 
+function activityStatusTone(item: WalletActivity, address?: string | null) {
+  const status = activityStatus(item, address);
+  if (status === 'Claimable' || status === 'Refundable') return 'status-open';
+  return status === 'Pending' || status === 'Sent' ? 'status-pending' : '';
+}
+
 function settledLabel(deposit: InboxDeposit) {
   if (!deposit.consumed) return '';
   if (deposit.status === 'refunded') return 'Refunded';
@@ -1337,39 +1631,71 @@ function depositStatus(deposit: InboxDeposit) {
 }
 
 function assetSubtitle(balance: WalletBalance) {
-  if (balance.isNative) return 'Stellar Lumens';
+  if (balance.isNative) return 'Lumens';
   return balance.issuer
     ? `${balance.name} · ${shortAddress(balance.issuer)}`
     : balance.name;
 }
 
-function LoginScreen({ login, notice }: { login: () => void; notice?: string }) {
+function GoogleBrandLogo({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className="provider-svg">
+      <path fill="#4285F4" d="M21.6 12.23c0-.71-.06-1.39-.18-2.05H12v3.88h5.38a4.6 4.6 0 0 1-2 3.02v2.51h3.24c1.9-1.75 2.98-4.33 2.98-7.36z" />
+      <path fill="#34A853" d="M12 22c2.7 0 4.96-.9 6.62-2.42l-3.24-2.51c-.9.6-2.04.96-3.38.96-2.6 0-4.8-1.76-5.58-4.12H3.08v2.59A9.99 9.99 0 0 0 12 22z" />
+      <path fill="#FBBC05" d="M6.42 13.91A6.01 6.01 0 0 1 6.11 12c0-.66.11-1.3.31-1.91V7.5H3.08a9.99 9.99 0 0 0 0 9l3.34-2.59z" />
+      <path fill="#EA4335" d="M12 5.97c1.47 0 2.79.5 3.83 1.5l2.87-2.87C16.95 2.99 14.7 2 12 2a9.99 9.99 0 0 0-8.92 5.5l3.34 2.59C7.2 7.73 9.4 5.97 12 5.97z" />
+    </svg>
+  );
+}
+
+function LinkedInBrandLogo({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className="provider-svg">
+      <path fill="#ffffff" d="M7.5 9.5h2.2V17H7.5V9.5zm1.1-3.2a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zM11.5 9.5h2.1v1c.4-.7 1.2-1.2 2.3-1.2 1.9 0 2.6 1.2 2.6 3.2V17h-2.2v-4c0-1-.3-1.5-1.1-1.5-.9 0-1.5.6-1.5 1.7V17h-2.2V9.5z" />
+    </svg>
+  );
+}
+
+function LoginScreen({
+  login,
+  notice,
+  busy = false,
+}: {
+  login: () => void;
+  notice?: string;
+  busy?: boolean;
+}) {
   return (
     <main className="login-screen">
       <header className="login-header">
         <div className="brand">
-          <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
-          <span className="brand-name">handlepay<span>.</span></span>
+          <span className="brand-mark"><img src="/fliud-logo.png?v=2" alt="" width={34} height={34} /></span>
+          <span className="brand-name">fliud<span>.</span></span>
         </div>
       </header>
       <section className="login-copy">
         <p className="overline">IDENTITY-ADDRESSED WALLET</p>
         <h1>Your money,<br />at your handle.</h1>
         <p className="login-lead">
-          Send and receive Stellar payments through the email and social accounts you
+          Send and receive payments through the email and social accounts you
           already use. Claim everything to a wallet only you control.
         </p>
         {notice ? (
           <p className="login-notice" role="status">{notice}</p>
         ) : null}
-        <button className="btn btn-primary btn-lg login-button" onClick={login}>
-          Continue to wallet
+        <button
+          className="btn btn-primary btn-lg login-button"
+          onClick={login}
+          disabled={busy}
+          aria-busy={busy}
+        >
+          {busy ? 'Opening sign-in…' : 'Continue to wallet'}
           <Icon name="send" size={18} />
         </button>
         <div className="login-points">
           <span><Icon name="shield" size={15} />Non-custodial</span>
           <span><Icon name="link" size={15} />Identity payments</span>
-          <span><Icon name="spark" size={15} />Built on Stellar</span>
+          <span><Icon name="wallet" size={15} />Claim to your wallet</span>
         </div>
       </section>
       <section className="login-visual" aria-hidden="true">
@@ -1377,37 +1703,93 @@ function LoginScreen({ login, notice }: { login: () => void; notice?: string }) 
           <div className="preview-card">
             <div className="preview-card-head">
               <span>Total balance</span>
-              <span>Stellar</span>
+              <span>Wallet</span>
             </div>
             <div className="preview-total">$1,998.60</div>
             <div className="preview-address">G7XK…9Q2M</div>
             <div className="preview-handles">
               <div className="preview-handle">
-                <span className="preview-handle-icon"><ProviderLogo type="google_oauth" size={14} /></span>
+                <span className="preview-handle-icon preview-handle-icon-google"><GoogleBrandLogo size={15} /></span>
                 <span className="preview-handle-copy">
                   <strong>maya@gmail.com</strong>
                   <small>Google</small>
                 </span>
               </div>
               <div className="preview-handle">
-                <span className="preview-handle-icon"><ProviderLogo type="github_oauth" size={14} /></span>
+                <span className="preview-handle-icon preview-handle-icon-github"><ProviderLogo type="github_oauth" size={14} /></span>
                 <span className="preview-handle-copy">
                   <strong>@maya-dev</strong>
                   <small>GitHub</small>
                 </span>
               </div>
               <div className="preview-handle">
-                <span className="preview-handle-icon"><ProviderLogo type="discord_oauth" size={14} /></span>
+                <span className="preview-handle-icon preview-handle-icon-discord"><ProviderLogo type="discord_oauth" size={14} /></span>
                 <span className="preview-handle-copy">
                   <strong>maya</strong>
                   <small>Discord</small>
                 </span>
               </div>
               <div className="preview-handle">
-                <span className="preview-handle-icon"><ProviderLogo type="twitter_oauth" size={13} /></span>
+                <span className="preview-handle-icon preview-handle-icon-x"><ProviderLogo type="twitter_oauth" size={13} /></span>
                 <span className="preview-handle-copy">
                   <strong>@mayapays</strong>
                   <small>X / Twitter</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-instagram"><ProviderLogo type="instagram_oauth" size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@maya.pays</strong>
+                  <small>Instagram</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-linkedin"><LinkedInBrandLogo size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@mayapays</strong>
+                  <small>LinkedIn</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-tiktok"><ProviderLogo type="tiktok_oauth" size={14} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@mayapays</strong>
+                  <small>TikTok</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-apple"><ProviderLogo type="apple_oauth" size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>maya@icloud.com</strong>
+                  <small>Apple</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-telegram"><ProviderLogo type="telegram" size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>@mayapays</strong>
+                  <small>Telegram</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-whatsapp"><ProviderLogo type="whatsapp" size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>+1 555 0142</strong>
+                  <small>WhatsApp</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-phone"><ProviderLogo type="phone" size={14} /></span>
+                <span className="preview-handle-copy">
+                  <strong>+1 555 0142</strong>
+                  <small>Phone</small>
+                </span>
+              </div>
+              <div className="preview-handle">
+                <span className="preview-handle-icon preview-handle-icon-wallet"><ProviderLogo type="wallet" size={15} /></span>
+                <span className="preview-handle-copy">
+                  <strong>G8RD…4K7P</strong>
+                  <small>External wallet</small>
                 </span>
               </div>
             </div>
@@ -1424,7 +1806,7 @@ function LoginScreen({ login, notice }: { login: () => void; notice?: string }) 
               </span>
               <div>
                 <strong>XLM</strong>
-                <small>Stellar Lumens</small>
+                <small>Lumens</small>
               </div>
               <span>
                 <strong>1,240.00</strong>
@@ -1469,7 +1851,7 @@ function StatusScreen({ message, detail }: { message: string; detail?: string })
     <main className="status-screen">
       <div className="status-card">
         <div className="spinner" aria-hidden="true" />
-        <p className="overline">HANDLEPAY</p>
+        <p className="overline">FLIUD</p>
         <h1>{message}</h1>
         {detail ? <p>{detail}</p> : null}
       </div>
@@ -1518,7 +1900,7 @@ function buildSendReceipt(data: SendSuccess): ReceiptData {
   lines.push({ label: 'Total paid', value: `${data.total} ${data.symbol}` });
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
   });
   lines.push({ label: 'Status', value: isWallet ? 'Completed' : 'Sent' });
   lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
@@ -1543,7 +1925,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
     const lines: ReceiptLine[] = [
       {
         label: 'Refunded',
-        value: group ? `${group.amount} ${group.symbol}` : '—',
+        value: group ? `${group.amount} ${group.symbol}` : 'N/A',
       },
     ];
     if (group?.fee) {
@@ -1557,7 +1939,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
     }
     lines.push({
       label: 'Date & time',
-      value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+      value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
     });
     lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
     return {
@@ -1565,7 +1947,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
       amount: group ? `${group.amount} ${group.symbol}` : 'Payment refunded',
       subtitle: walletAddress
         ? `Returned to ${shortAddress(walletAddress)}`
-        : 'Returned to your Stellar wallet',
+        : 'Returned to your wallet',
       symbol: group?.symbol ?? data.groups[0]?.symbol ?? 'XLM',
       status: 'Completed',
       lines,
@@ -1592,7 +1974,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
   }
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || '—',
+    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
   });
   lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
   return {
@@ -1600,7 +1982,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
     amount: single ? `${single.amount} ${single.symbol}` : `${data.count} payments`,
     subtitle: walletAddress
       ? `Added to ${shortAddress(walletAddress)}`
-      : 'Added to your Stellar wallet',
+      : 'Added to your wallet',
     symbol: single?.symbol ?? data.groups[0]?.symbol ?? 'XLM',
     status: 'Completed',
     lines,
@@ -1648,11 +2030,11 @@ function buildActivityReceipt(
   let subtitle = isClaim
     ? walletAddress
       ? `Added to ${shortAddress(walletAddress)}`
-      : 'Added to your Stellar wallet'
+      : 'Added to your wallet'
     : isRefund
       ? walletAddress
         ? `Returned to ${shortAddress(walletAddress)}`
-        : 'Returned to your Stellar wallet'
+        : 'Returned to your wallet'
       : isTransfer
         ? isSent
           ? `Sent to ${shortAddress(item.counterparty_address ?? '')}`
@@ -1688,7 +2070,7 @@ function buildActivityReceipt(
   } else if (isClaim) {
     lines.push({
       label: 'Wallet',
-      value: walletAddress || 'Your Stellar wallet',
+      value: walletAddress || 'Your wallet',
       mono: Boolean(walletAddress),
     });
   } else {
@@ -1702,7 +2084,7 @@ function buildActivityReceipt(
   }
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(item.funded_at) || '—',
+    value: formatDepositDate(item.funded_at) || 'N/A',
   });
   lines.push({ label: 'Status', value: activityStatus(item, walletAddress) });
   lines.push({ label: 'Transaction hash', value: txHash, mono: true });
@@ -1739,12 +2121,44 @@ function formatUserError(error: unknown, fallback: string): string {
     return 'The wallet service could not be reached. Check your internet connection and try again.';
   }
   if (/account not found/i.test(raw)) {
-    return 'Your Stellar account needs a small XLM balance to activate before it can send or claim.';
+    return 'Your account needs a small XLM balance to activate before it can send or claim.';
   }
   if (/^Transaction failed:|^Transaction submission failed:|Bad union switch|HostError|Error\(/i.test(raw)) {
-    return 'The Stellar transaction could not be completed. No funds were moved. Refresh and try again.';
+    return 'The transaction could not be completed. No funds were moved. Refresh and try again.';
   }
   return raw.length > 320 ? `${raw.slice(0, 317)}…` : raw;
+}
+
+const FALLBACK_NATIVE_RESERVE = '2';
+const CLASSIC_SEND_FEE_RESERVE_STROOPS = 10_000n; // 0.001 XLM
+const CONTRACT_SEND_FEE_RESERVE_STROOPS = 500_000n; // 0.05 XLM
+
+function nativeSpendableStroops(
+  balanceStroops: bigint,
+  nativeReserve: string,
+  walletTransfer: boolean,
+): bigint {
+  let reserveStroops: bigint;
+  try {
+    reserveStroops = parsePositiveAmount(nativeReserve);
+  } catch {
+    reserveStroops = 20_000_000n;
+  }
+  const feeReserve = walletTransfer
+    ? CLASSIC_SEND_FEE_RESERVE_STROOPS
+    : CONTRACT_SEND_FEE_RESERVE_STROOPS;
+  const locked = reserveStroops + feeReserve;
+  return balanceStroops > locked ? balanceStroops - locked : 0n;
+}
+
+function spendableSendStroops(
+  balance: WalletBalance,
+  nativeReserve: string,
+  walletTransfer: boolean,
+): bigint {
+  const balanceStroops = parsePositiveAmount(balance.amount);
+  if (!balance.isNative) return balanceStroops;
+  return nativeSpendableStroops(balanceStroops, nativeReserve, walletTransfer);
 }
 
 function sendAmountError(
@@ -1753,6 +2167,7 @@ function sendAmountError(
   walletTransfer: boolean,
   feeBps: number,
   feeKnown: boolean,
+  nativeReserve: string,
 ): string | null {
   if (!balance) return 'You need a funded asset before sending.';
   if (!raw.trim()) return 'Enter an amount to send.';
@@ -1764,18 +2179,31 @@ function sendAmountError(
   } catch (error) {
     return error instanceof Error ? error.message : 'Enter a valid amount.';
   }
+  if (balance.isNative) {
+    availableStroops = nativeSpendableStroops(
+      availableStroops,
+      nativeReserve,
+      walletTransfer,
+    );
+  }
+  const nativeReserveNote = balance.isNative
+    ? 'A small XLM reserve is kept for network fees.'
+    : '';
+  const availableMessage = balance.isNative
+    ? `Amount exceeds your spendable XLM balance. ${nativeReserveNote}`
+    : `Amount exceeds your available ${balance.code} balance.`;
   if (walletTransfer) {
-    return netStroops > availableStroops
-      ? `Amount exceeds your available ${balance.code} balance.`
-      : null;
+    return netStroops > availableStroops ? availableMessage : null;
   }
   if (feeKnown) {
     const grossStroops = grossForNetAmount(netStroops, feeBps);
     if (grossStroops > availableStroops) {
-      return `Amount plus the ${formatFeeBps(feeBps)} fee exceeds your available ${balance.code} balance.`;
+      return balance.isNative
+        ? `Amount plus the ${formatFeeBps(feeBps)} fee exceeds your spendable XLM balance. ${nativeReserveNote}`
+        : `Amount plus the ${formatFeeBps(feeBps)} fee exceeds your available ${balance.code} balance.`;
     }
   } else if (netStroops > availableStroops) {
-    return `Amount exceeds your available ${balance.code} balance.`;
+    return availableMessage;
   }
   return null;
 }
@@ -1794,6 +2222,8 @@ type WalletCache = {
   updatedAt: number;
   balances: WalletBalances | null;
   inbox: WalletInbox | null;
+  inboxFilter?: InboxFilter;
+  inboxPage?: number;
   activity: WalletActivity[];
   activitySynced: boolean;
   feePolicy: FeePolicy | null;
@@ -1802,13 +2232,308 @@ type WalletCache = {
   beneficiaries: Beneficiary[];
 };
 
-const WALLET_CACHE_KEY = 'handlepay-wallet-cache-v1';
+const WALLET_CACHE_KEY = 'fliud-wallet-cache-v1';
 
 function isIdentityTypeName(value: unknown): value is IdentityTypeName {
   return (
     typeof value === 'string' &&
     IDENTITY_TYPES.some((item) => item.name === value)
   );
+}
+
+function normalizeBeneficiaryIdentity(identity: BeneficiaryIdentity): BeneficiaryIdentity {
+  const trimmed = identity.value.trim();
+  return {
+    type: identity.type,
+    value: identity.type === 'wallet' ? trimmed : normalizeIdentityValue(identity.type, trimmed),
+  };
+}
+
+function beneficiaryIdentityKey(identity: BeneficiaryIdentity) {
+  const normalized = normalizeBeneficiaryIdentity(identity);
+  return `${normalized.type}:${normalized.value}`;
+}
+
+const RECIPIENT_CONFIRMATIONS_KEY = 'fliud-confirmed-recipients-v1';
+const RECIPIENT_CONFIRMATIONS_LIMIT = 200;
+
+function recipientConfirmationKey(type: IdentityTypeName, value: string) {
+  return beneficiaryIdentityKey(
+    normalizeBeneficiaryIdentity({ type, value }),
+  );
+}
+
+function readRecipientConfirmations(): string[] {
+  try {
+    const raw = localStorage.getItem(RECIPIENT_CONFIRMATIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      .slice(-RECIPIENT_CONFIRMATIONS_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+function writeRecipientConfirmations(keys: string[]) {
+  try {
+    localStorage.setItem(
+      RECIPIENT_CONFIRMATIONS_KEY,
+      JSON.stringify(keys.slice(-RECIPIENT_CONFIRMATIONS_LIMIT)),
+    );
+  } catch {
+    // Confirmations stay in memory when storage is unavailable.
+  }
+}
+
+function beneficiaryContainsIdentity(beneficiary: Beneficiary, identity: BeneficiaryIdentity) {
+  const key = beneficiaryIdentityKey(identity);
+  return beneficiary.identities.some((entry) => beneficiaryIdentityKey(entry) === key);
+}
+
+function findBeneficiaryByIdentity(beneficiaries: Beneficiary[], identity: BeneficiaryIdentity) {
+  return beneficiaries.find((item) => beneficiaryContainsIdentity(item, identity)) ?? null;
+}
+
+function findBeneficiaryByName(beneficiaries: Beneficiary[], name: string) {
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return null;
+  return (
+    beneficiaries.find((item) => item.name.trim().toLowerCase() === normalized) ?? null
+  );
+}
+
+function beneficiaryMatchesSearch(beneficiary: Beneficiary, rawQuery: string) {
+  const query = rawQuery.trim().toLowerCase().replace(/^@/, '');
+  if (!query) return true;
+  const searchable = [
+    beneficiary.name,
+    ...beneficiary.identities.flatMap((identity) => [
+      identity.type,
+      displayIdentity(identity.type),
+      identity.value,
+      displayIdentityValue(identity.type, identity.value),
+      shortCredentialValue(identity.type, identity.value),
+    ]),
+  ];
+  return searchable.some((value) => value.toLowerCase().includes(query));
+}
+
+function beneficiarySuggestionScore(beneficiary: Beneficiary, rawQuery: string) {
+  const query = rawQuery.trim().toLowerCase().replace(/^@/, '');
+  if (!query) return -1;
+  const candidates = [
+    beneficiary.name.trim().toLowerCase(),
+    ...beneficiary.identities.flatMap((identity) => [
+      displayIdentityValue(identity.type, identity.value).trim().toLowerCase(),
+      identity.value.trim().toLowerCase(),
+      shortCredentialValue(identity.type, identity.value).trim().toLowerCase(),
+    ]),
+  ];
+  let score = -1;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate === query) {
+      score = Math.max(score, 100);
+    } else if (candidate.startsWith(query)) {
+      score = Math.max(score, 80);
+    } else if (candidate.includes(query)) {
+      score = Math.max(score, 60);
+    }
+  }
+  return score;
+}
+
+function bestBeneficiaryIdentityForQuery(
+  beneficiary: Beneficiary,
+  rawQuery: string,
+): BeneficiaryIdentity {
+  const query = rawQuery.trim().toLowerCase().replace(/^@/, '');
+  let best = beneficiary.identities[0];
+  let bestScore = -1;
+  for (const identity of beneficiary.identities) {
+    const candidates = [
+      displayIdentityValue(identity.type, identity.value).trim().toLowerCase(),
+      identity.value.trim().toLowerCase(),
+      shortCredentialValue(identity.type, identity.value).trim().toLowerCase(),
+    ];
+    let score = -1;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      if (candidate === query) score = Math.max(score, 100);
+      else if (candidate.startsWith(query)) score = Math.max(score, 80);
+      else if (candidate.includes(query)) score = Math.max(score, 60);
+    }
+    if (score > bestScore) {
+      best = identity;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+type RecentRecipient = {
+  type: IdentityTypeName;
+  value: string;
+  updatedAt: number;
+};
+
+type RecipientSuggestion = {
+  key: string;
+  identity: BeneficiaryIdentity;
+  beneficiary: Beneficiary | null;
+  score: number;
+  updatedAt: number;
+};
+
+function recentRecipientsFromActivity(
+  activity: WalletActivity[],
+  sentCredentials: Record<string, StoredCredential>,
+  linkedIdentityHashes: Map<string, StoredCredential>,
+): RecentRecipient[] {
+  const seen = new Set<string>();
+  const result: RecentRecipient[] = [];
+  const ordered = [...activity].sort(
+    (a, b) => Number(b.funded_at) - Number(a.funded_at),
+  );
+  for (const item of ordered) {
+    if (item.direction !== 'sent' || item.kind === 'claim') continue;
+    const credential = resolveActivityCredential(
+      item,
+      sentCredentials,
+      linkedIdentityHashes,
+    );
+    if (!credential || !isIdentityTypeName(credential.type)) continue;
+    const identity = normalizeBeneficiaryIdentity({
+      type: credential.type,
+      value: credential.value,
+    });
+    if (!identity.value) continue;
+    if (identity.type === 'wallet' && !isValidStellarPublicKey(identity.value)) {
+      continue;
+    }
+    const key = beneficiaryIdentityKey(identity);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const fundedAt = Number(item.funded_at);
+    result.push({
+      type: identity.type,
+      value: identity.value,
+      updatedAt: Number.isFinite(fundedAt) ? fundedAt * 1000 : 0,
+    });
+    if (result.length >= 12) break;
+  }
+  return result;
+}
+
+function recentRecipientSuggestionScore(recipient: RecentRecipient, rawQuery: string) {
+  const query = rawQuery.trim().toLowerCase().replace(/^@/, '');
+  if (!query) return -1;
+  const candidates = [
+    displayIdentityValue(recipient.type, recipient.value).trim().toLowerCase(),
+    recipient.value.trim().toLowerCase(),
+    shortCredentialValue(recipient.type, recipient.value).trim().toLowerCase(),
+  ];
+  let score = -1;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate === query) score = Math.max(score, 100);
+    else if (candidate.startsWith(query)) score = Math.max(score, 80);
+    else if (candidate.includes(query)) score = Math.max(score, 60);
+  }
+  return score;
+}
+
+function buildRecipientSuggestions(
+  beneficiaries: Beneficiary[],
+  recentRecipients: RecentRecipient[],
+  rawQuery: string,
+): RecipientSuggestion[] {
+  if (!rawQuery.trim()) return [];
+  const savedKeys = new Set<string>();
+  for (const beneficiary of beneficiaries) {
+    for (const identity of beneficiary.identities) {
+      savedKeys.add(beneficiaryIdentityKey(identity));
+    }
+  }
+  const suggestions: RecipientSuggestion[] = [];
+  for (const beneficiary of beneficiaries) {
+    const score = beneficiarySuggestionScore(beneficiary, rawQuery);
+    if (score < 0) continue;
+    suggestions.push({
+      key: `beneficiary:${beneficiary.id}`,
+      identity: bestBeneficiaryIdentityForQuery(beneficiary, rawQuery),
+      beneficiary,
+      score,
+      updatedAt: beneficiary.updatedAt,
+    });
+  }
+  for (const recent of recentRecipients) {
+    const identity = normalizeBeneficiaryIdentity({
+      type: recent.type,
+      value: recent.value,
+    });
+    if (savedKeys.has(beneficiaryIdentityKey(identity))) continue;
+    const score = recentRecipientSuggestionScore(recent, rawQuery);
+    if (score < 0) continue;
+    suggestions.push({
+      key: `recent:${beneficiaryIdentityKey(identity)}`,
+      identity,
+      beneficiary: null,
+      score,
+      updatedAt: recent.updatedAt,
+    });
+  }
+  return suggestions
+    .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt)
+    .slice(0, 5);
+}
+
+type BeneficiarySaveTarget = {
+  target: Beneficiary | null;
+  reason: 'selected' | 'identity' | 'name' | 'new';
+  identityOwner: Beneficiary | null;
+  alreadyContainsIdentity: boolean;
+};
+
+function resolveBeneficiarySaveTarget(
+  beneficiaries: Beneficiary[],
+  identity: BeneficiaryIdentity | null,
+  rawName: string,
+  selectedId: string | null,
+): BeneficiarySaveTarget {
+  const selected = selectedId
+    ? beneficiaries.find((item) => item.id === selectedId) ?? null
+    : null;
+  const identityOwner = identity ? findBeneficiaryByIdentity(beneficiaries, identity) : null;
+  if (selected) {
+    return {
+      target: selected,
+      reason: 'selected',
+      identityOwner,
+      alreadyContainsIdentity: identity ? beneficiaryContainsIdentity(selected, identity) : false,
+    };
+  }
+  if (identity && identityOwner) {
+    return {
+      target: identityOwner,
+      reason: 'identity',
+      identityOwner,
+      alreadyContainsIdentity: true,
+    };
+  }
+  const nameMatch = findBeneficiaryByName(beneficiaries, rawName);
+  if (nameMatch) {
+    return {
+      target: nameMatch,
+      reason: 'name',
+      identityOwner,
+      alreadyContainsIdentity: identity ? beneficiaryContainsIdentity(nameMatch, identity) : false,
+    };
+  }
+  return { target: null, reason: 'new', identityOwner, alreadyContainsIdentity: false };
 }
 
 function sanitizeBeneficiaries(value: unknown): Beneficiary[] {
@@ -1825,10 +2550,15 @@ function sanitizeBeneficiaries(value: unknown): Beneficiary[] {
       if (!isRecord(rawIdentity)) continue;
       if (!isIdentityTypeName(rawIdentity.type)) continue;
       if (typeof rawIdentity.value !== 'string' || !rawIdentity.value) continue;
-      const key = `${rawIdentity.type}:${rawIdentity.value}`;
+      const normalized = normalizeBeneficiaryIdentity({
+        type: rawIdentity.type,
+        value: rawIdentity.value,
+      });
+      if (!normalized.value) continue;
+      const key = beneficiaryIdentityKey(normalized);
       if (seen.has(key)) continue;
       seen.add(key);
-      identities.push({ type: rawIdentity.type, value: rawIdentity.value });
+      identities.push(normalized);
     }
     if (!identities.length) continue;
     result.push({
@@ -1846,10 +2576,6 @@ function newBeneficiaryId() {
   return `beneficiary-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function beneficiaryIdentityKey(identity: BeneficiaryIdentity) {
-  return `${identity.type}:${identity.value}`;
-}
-
 function beneficiaryNameFallback(identity: BeneficiaryIdentity) {
   return shortCredentialValue(identity.type, identity.value) || displayIdentity(identity.type);
 }
@@ -1860,28 +2586,34 @@ function saveBeneficiaryIdentity(
   identity: BeneficiaryIdentity,
   targetId: string | null,
 ): Beneficiary[] {
+  const normalizedIdentity = normalizeBeneficiaryIdentity(identity);
   const trimmedName = rawName.trim();
   const now = Date.now();
   let resolvedId =
     targetId && beneficiaries.some((item) => item.id === targetId) ? targetId : null;
+  let resolvedName = trimmedName;
   if (!resolvedId) {
-    const existing = beneficiaries.find((item) =>
-      item.identities.some((entry) => beneficiaryIdentityKey(entry) === beneficiaryIdentityKey(identity)),
-    );
-    resolvedId = existing?.id ?? null;
+    resolvedId = findBeneficiaryByIdentity(beneficiaries, normalizedIdentity)?.id ?? null;
+  }
+  if (!resolvedId) {
+    const existingByName = findBeneficiaryByName(beneficiaries, trimmedName);
+    if (existingByName) {
+      resolvedId = existingByName.id;
+      resolvedName = existingByName.name;
+    }
   }
   if (!resolvedId) {
     return [
       ...beneficiaries,
       {
         id: newBeneficiaryId(),
-        name: trimmedName || beneficiaryNameFallback(identity),
-        identities: [identity],
+        name: resolvedName || beneficiaryNameFallback(normalizedIdentity),
+        identities: [normalizedIdentity],
         updatedAt: now,
       },
     ];
   }
-  const key = beneficiaryIdentityKey(identity);
+  const key = beneficiaryIdentityKey(normalizedIdentity);
   return beneficiaries
     .map((item) => {
       if (item.id !== resolvedId) {
@@ -1898,8 +2630,8 @@ function saveBeneficiaryIdentity(
       );
       return {
         ...item,
-        name: trimmedName || item.name,
-        identities: alreadyIncluded ? item.identities : [...item.identities, identity],
+        name: resolvedName || item.name,
+        identities: alreadyIncluded ? item.identities : [...item.identities, normalizedIdentity],
         updatedAt: now,
       };
     })
@@ -1915,12 +2647,25 @@ function readWalletCache(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<WalletCache>;
     if (parsed.address !== address || parsed.network !== network) return null;
+    const inboxFilter: InboxFilter | undefined =
+      parsed.inboxFilter === 'unclaimed' ||
+      parsed.inboxFilter === 'window-ended' ||
+      parsed.inboxFilter === 'all'
+        ? parsed.inboxFilter
+        : undefined;
     return {
       address,
       network,
       updatedAt: Number(parsed.updatedAt) || Date.now(),
       balances: parsed.balances ?? null,
-      inbox: parsed.inbox ?? null,
+      inbox: normalizeWalletInbox(parsed.inbox),
+      inboxFilter,
+      inboxPage:
+        typeof parsed.inboxPage === 'number' &&
+        Number.isFinite(parsed.inboxPage) &&
+        parsed.inboxPage >= 1
+          ? Math.floor(parsed.inboxPage)
+          : undefined,
       activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       activitySynced: Boolean(parsed.activitySynced),
       feePolicy: parsed.feePolicy ?? null,
@@ -2029,6 +2774,10 @@ function groupActivitiesByDay(items: WalletActivity[]): ActivityDayGroup[] {
   }));
 }
 
+function activityCountLabel(total: number) {
+  return `${total} ${total === 1 ? 'transaction' : 'transactions'}`;
+}
+
 function shortCredentialValue(type: string, value: string) {
   if (type === 'wallet') return shortAddress(value);
   return displayIdentityValue(type, value);
@@ -2099,6 +2848,7 @@ function ActivityDetail({
   hideAmounts,
   walletAddress,
   refundingId,
+  activationRequired,
   onRefund,
 }: {
   item: WalletActivity;
@@ -2106,6 +2856,7 @@ function ActivityDetail({
   hideAmounts: boolean;
   walletAddress: string | null;
   refundingId: string | null;
+  activationRequired: boolean;
   onRefund: (item: WalletActivity) => void;
 }) {
   const type = credential?.type ?? activityIdentityType(item) ?? 'wallet';
@@ -2134,6 +2885,7 @@ function ActivityDetail({
   const txHash = activityTxHash(item);
   const receipt = buildActivityReceipt(item, credential, walletAddress);
   const [receiptNotice, setReceiptNotice] = useState('');
+  const receiptFlight = useSingleFlight();
   const counterpartyFull =
     item.kind === 'transfer'
       ? item.counterparty_address ?? ''
@@ -2148,6 +2900,21 @@ function ActivityDetail({
           ? shortCredentialValue(credential.type, credential.value)
           : `${identityLabel} identity`
         : shortAddress(counterpartyFull);
+
+  function runReceiptAction(
+    key: string,
+    task: () => Promise<string | void>,
+    failureNotice: string,
+  ) {
+    void receiptFlight.run(key, async () => {
+      try {
+        const notice = await task();
+        if (typeof notice === 'string') setReceiptNotice(notice);
+      } catch {
+        setReceiptNotice(failureNotice);
+      }
+    });
+  }
 
   return (
     <div className="activity-detail" id={`activity-detail-${item.deposit_id}`}>
@@ -2189,11 +2956,11 @@ function ActivityDetail({
         </div>
         <div className="activity-detail-item">
           <span>{isSent ? 'Recipient' : 'Sender'}</span>
-          <strong title={counterpartyFull || undefined}>{counterpartyDisplay || '—'}</strong>
+          <strong title={counterpartyFull || undefined}>{counterpartyDisplay || 'N/A'}</strong>
         </div>
         <div className="activity-detail-item">
           <span>Date &amp; time</span>
-          <strong>{formatDepositDate(item.funded_at) || '—'}</strong>
+          <strong>{formatDepositDate(item.funded_at) || 'N/A'}</strong>
         </div>
         {deadline ? (
           <div className="activity-detail-item">
@@ -2220,7 +2987,12 @@ function ActivityDetail({
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={refundingId !== null}
+            disabled={refundingId !== null || activationRequired}
+            title={
+              activationRequired
+                ? 'Activate your wallet with a small XLM balance first.'
+                : undefined
+            }
             onClick={() => onRefund(item)}
           >
             {refundingId === item.deposit_id
@@ -2258,73 +3030,82 @@ function ActivityDetail({
           <div className="activity-receipt-actions">
             <SocialShareButton
               className="btn btn-ghost btn-sm"
-              title="HandlePay payment"
+              title="Fliud payment"
               text={
                 hideAmounts
-                  ? 'HandlePay transaction on Stellar'
+                  ? 'Fliud transaction'
                   : receiptShareSummary(receipt)
               }
               url={explorerTxUrl(txHash)}
               onNotice={setReceiptNotice}
+              disabled={receiptFlight.activeKey !== null}
             />
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => {
-                void shareReceiptPng(
-                  receipt,
-                  `handlepay-receipt-${txHash.slice(0, 8)}.png`,
-                  'HandlePay receipt',
-                  `${receipt.amount} · ${receipt.overline}`,
+              disabled={receiptFlight.activeKey !== null}
+              onClick={() =>
+                runReceiptAction(
+                  'share',
+                  async () => {
+                    const result = await shareReceiptPng(
+                      receipt,
+                      `fliud-receipt-${txHash.slice(0, 8)}.png`,
+                      'Fliud receipt',
+                      `${receipt.amount} · ${receipt.overline}`,
+                    );
+                    return result === 'downloaded'
+                      ? 'Receipt image downloaded. Attach it to share it.'
+                      : '';
+                  },
+                  'Could not create the receipt image.',
                 )
-                  .then((result) => {
-                    if (result === 'downloaded') {
-                      setReceiptNotice('Receipt image downloaded. Attach it to share it.');
-                    } else if (result === 'shared') {
-                      setReceiptNotice('');
-                    }
-                  })
-                  .catch(() =>
-                    setReceiptNotice('Could not create the receipt image.'),
-                  );
-              }}
+              }
             >
               <Icon name="share" size={14} />
-              Share PNG
+              {receiptFlight.activeKey === 'share' ? 'Preparing…' : 'Share PNG'}
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => {
-                void downloadReceiptPng(
-                  receipt,
-                  `handlepay-receipt-${txHash.slice(0, 8)}.png`,
+              disabled={receiptFlight.activeKey !== null}
+              onClick={() =>
+                runReceiptAction(
+                  'png',
+                  async () => {
+                    await downloadReceiptPng(
+                      receipt,
+                      `fliud-receipt-${txHash.slice(0, 8)}.png`,
+                    );
+                    return 'PNG receipt downloaded.';
+                  },
+                  'Could not create the receipt image.',
                 )
-                  .then(() => setReceiptNotice('PNG receipt downloaded.'))
-                  .catch(() =>
-                    setReceiptNotice('Could not create the receipt image.'),
-                  );
-              }}
+              }
             >
               <Icon name="download" size={14} />
-              PNG receipt
+              {receiptFlight.activeKey === 'png' ? 'Preparing…' : 'PNG receipt'}
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => {
-                void downloadReceiptPdf(
-                  receipt,
-                  `handlepay-receipt-${txHash.slice(0, 8)}.pdf`,
+              disabled={receiptFlight.activeKey !== null}
+              onClick={() =>
+                runReceiptAction(
+                  'pdf',
+                  async () => {
+                    await downloadReceiptPdf(
+                      receipt,
+                      `fliud-receipt-${txHash.slice(0, 8)}.pdf`,
+                    );
+                    return 'PDF receipt downloaded.';
+                  },
+                  'Could not create the PDF receipt.',
                 )
-                  .then(() => setReceiptNotice('PDF receipt downloaded.'))
-                  .catch(() =>
-                    setReceiptNotice('Could not create the PDF receipt.'),
-                  );
-              }}
+              }
             >
               <Icon name="download" size={14} />
-              PDF receipt
+              {receiptFlight.activeKey === 'pdf' ? 'Preparing…' : 'PDF receipt'}
             </button>
           </div>
         ) : null}
@@ -2396,6 +3177,15 @@ function qrAssetLabel(code: string) {
   return code.toUpperCase() === 'USDT0' ? 'USDT' : code;
 }
 
+function receiveAssetOptions() {
+  return Array.from(
+    new Set([
+      ...['XLM', 'USDC', 'USDT'],
+      ...config.autoTrustAssets.map((item) => qrAssetLabel(item.code.toUpperCase())),
+    ]),
+  );
+}
+
 function downloadDataUrl(dataUrl: string, filename: string) {
   const link = document.createElement('a');
   link.href = dataUrl;
@@ -2424,11 +3214,9 @@ async function copyTextToClipboard(value: string) {
 function ReceiveQrPanel({
   address,
   identities,
-  onScannedLink,
 }: {
   address: string | null;
   identities: LinkedIdentityView[];
-  onScannedLink: (parsed: ParsedPaymentLink) => void;
 }) {
   const targets = receiveQrTargets(address, identities);
   const [selectedKey, setSelectedKey] = useState('');
@@ -2437,15 +3225,11 @@ function ReceiveQrPanel({
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrError, setQrError] = useState('');
   const [actionMessage, setActionMessage] = useState('');
-  const [readerBusy, setReaderBusy] = useState(false);
-  const [readerError, setReaderError] = useState('');
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const actionFlight = useSingleFlight();
 
   const activeTarget =
     targets.find((target) => target.key === selectedKey) ?? targets[0] ?? null;
-  const assetOptions = Array.from(
-    new Set(['XLM', ...config.autoTrustAssets.map((item) => item.code.toUpperCase())]),
-  );
+  const assetOptions = receiveAssetOptions();
   const amountError = validateQrAmount(amount);
   const link =
     activeTarget && !amountError
@@ -2454,15 +3238,18 @@ function ReceiveQrPanel({
           identityValue: activeTarget.value,
           amount: amount.trim() || undefined,
           asset: asset || undefined,
+          network: config.stellarNetwork,
+          source: 'qr',
+          siteUrl: config.siteUrl || undefined,
         })
       : '';
   const qrLoading = Boolean(link) && !qrDataUrl && !qrError;
   const receiveShareText =
     amount.trim() && !amountError
-      ? `Pay me ${amount.trim()}${asset ? ` ${qrAssetLabel(asset)}` : ''} on HandlePay`
+      ? `Pay me ${amount.trim()}${asset ? ` ${qrAssetLabel(asset)}` : ''} on Fliud`
       : asset
-        ? `Pay me in ${qrAssetLabel(asset)} on HandlePay`
-        : 'Pay me on HandlePay';
+        ? `Pay me in ${qrAssetLabel(asset)} on Fliud`
+        : 'Pay me on Fliud';
 
   useEffect(() => {
     let active = true;
@@ -2487,61 +3274,64 @@ function ReceiveQrPanel({
     };
   }, [link]);
 
-  async function shareQrImage() {
+  function shareQrImage() {
     if (!qrDataUrl || !activeTarget) return;
-    setActionMessage('');
     const safeValue = activeTarget.value.replace(/[^A-Za-z0-9]+/g, '-').slice(0, 32);
-    const filename = `handlepay-${activeTarget.type}-${safeValue || 'qr'}.png`;
-    try {
-      const response = await fetch(qrDataUrl);
-      const blob = await response.blob();
-      const file = new File([blob], filename, { type: 'image/png' });
-      let canShareFile = false;
+    const filename = `fliud-${activeTarget.type}-${safeValue || 'qr'}.png`;
+    void actionFlight.run('share', async () => {
+      setActionMessage('');
       try {
-        canShareFile =
-          typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] });
-      } catch {
-        canShareFile = false;
+        const response = await fetch(qrDataUrl);
+        const blob = await response.blob();
+        const file = new File([blob], filename, { type: 'image/png' });
+        let canShareFile = false;
+        try {
+          canShareFile =
+            typeof navigator.canShare === 'function' &&
+            navigator.canShare({ files: [file] });
+        } catch {
+          canShareFile = false;
+        }
+        if (canShareFile) {
+          await navigator.share({
+            files: [file],
+            title: 'Fliud payment QR',
+            text: 'Scan or upload this QR to pay me on Fliud.',
+          });
+          setActionMessage('QR code shared.');
+          return;
+        }
+        downloadDataUrl(qrDataUrl, filename);
+        setActionMessage('QR image downloaded. Attach it to share it.');
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        setActionMessage('Could not share the QR image. Try downloading it instead.');
       }
-      if (canShareFile) {
-        await navigator.share({
-          files: [file],
-          title: 'HandlePay payment QR',
-          text: 'Scan or upload this QR to pay me on HandlePay.',
-        });
-        setActionMessage('QR code shared.');
-        return;
-      }
-      downloadDataUrl(qrDataUrl, filename);
-      setActionMessage('QR image downloaded. Attach it to share it.');
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      setActionMessage('Could not share the QR image. Try downloading it instead.');
-    }
+    });
   }
 
-  async function handleQrFile(file: File | undefined) {
-    if (!file) return;
-    setReaderBusy(true);
-    setReaderError('');
-    try {
-      const text = await decodeQrImageFile(file);
-      const parsed = parsePaymentUrl(text);
-      if (!parsed.hasAction) {
-        setReaderError(
-          parsed.issues[0] ?? 'This QR code does not contain a HandlePay payment link.',
-        );
-        return;
-      }
-      onScannedLink(parsed);
-    } catch (error) {
-      setReaderError(
-        error instanceof Error ? error.message : 'Could not read that QR image.',
+  function downloadQrImage() {
+    if (!qrDataUrl || !activeTarget) return;
+    const safeValue = activeTarget.value.replace(/[^A-Za-z0-9]+/g, '-').slice(0, 32);
+    void actionFlight.run('download', () => {
+      downloadDataUrl(
+        qrDataUrl,
+        `fliud-${activeTarget.type}-${safeValue || 'qr'}.png`,
       );
-    } finally {
-      setReaderBusy(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+      setActionMessage('QR image downloaded.');
+    });
+  }
+
+  function copyPaymentLink() {
+    if (!link) return;
+    void actionFlight.run('copy', async () => {
+      try {
+        await copyTextToClipboard(link);
+        setActionMessage('Payment link copied.');
+      } catch {
+        setActionMessage('Could not copy the payment link.');
+      }
+    });
   }
 
   return (
@@ -2549,16 +3339,15 @@ function ReceiveQrPanel({
       <div className="qr-card">
         <div className="qr-card-head">
           <div>
-            <p className="overline">PAYMENT QR</p>
-            <h2>Get paid with a QR code</h2>
+            <p className="overline">RECEIVING IDENTITY</p>
+            <h2>Choose where to get paid</h2>
           </div>
           <span className="qr-card-icon" aria-hidden="true">
-            <Icon name="qr" size={20} />
+            <Icon name="link" size={20} />
           </span>
         </div>
         <p className="qr-card-lead">
-          Choose which identity to receive to, then share the payment link, send the QR image,
-          or let someone upload it in HandlePay.
+          Pick an identity to receive to, then add an optional amount or token.
         </p>
 
         {targets.length ? (
@@ -2611,79 +3400,101 @@ function ReceiveQrPanel({
         )}
 
         {activeTarget ? (
-          <>
-            <div className="qr-stage">
-              {qrDataUrl ? (
-                <img
-                  className="qr-image"
-                  src={qrDataUrl}
-                  alt={`Payment QR for ${activeTarget.label} ${activeTarget.display}`}
+          <details className="qr-advanced">
+            <summary>Advanced · request an amount or token</summary>
+            <div className="qr-advanced-body">
+              <label htmlFor="qr-amount">
+                <span>Amount (optional)</span>
+                <input
+                  id="qr-amount"
+                  value={amount}
+                  onChange={(event) => {
+                    setAmount(event.target.value);
+                    setActionMessage('');
+                  }}
+                  inputMode="decimal"
+                  placeholder="Any amount"
+                  autoComplete="off"
+                  aria-invalid={amountError ? true : undefined}
                 />
+              </label>
+              <label htmlFor="qr-asset">
+                <span>Token (optional)</span>
+                <select
+                  id="qr-asset"
+                  value={asset}
+                  onChange={(event) => {
+                    setAsset(event.target.value);
+                    setActionMessage('');
+                  }}
+                >
+                  <option value="">Any token</option>
+                  {assetOptions.map((code) => (
+                    <option key={code} value={code}>
+                      {qrAssetLabel(code)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {amountError ? (
+              <p className="qr-field-error" role="alert">
+                {amountError}
+              </p>
+            ) : (
+              <p className="qr-advanced-note">
+                These details are prefilled for the sender when they scan or upload this
+                QR image. They can still edit them before sending.
+              </p>
+            )}
+          </details>
+        ) : null}
+      </div>
+
+      <div className="qr-card qr-preview-card">
+        <div className="qr-card-head">
+          <div>
+            <p className="overline">PAYMENT QR</p>
+            <h2>Scan or share</h2>
+          </div>
+          <span className="qr-card-icon" aria-hidden="true">
+            <Icon name="qr" size={20} />
+          </span>
+        </div>
+        <p className="qr-card-lead">
+          Scan the code or share the link to get paid to your selected identity.
+        </p>
+
+        <div className="qr-stage">
+          {!activeTarget ? (
+            <div className="qr-placeholder">
+              <Icon name="qr" size={28} />
+              <span>Choose a receiving identity to generate your QR code.</span>
+            </div>
+          ) : qrDataUrl ? (
+            <img
+              className="qr-image"
+              src={qrDataUrl}
+              alt={`Payment QR for ${activeTarget.label} ${activeTarget.display}`}
+            />
+          ) : (
+            <div className="qr-placeholder">
+              {amountError ? (
+                <span>Fix the amount to update the QR code.</span>
+              ) : qrError ? (
+                <span>{qrError}</span>
               ) : (
-                <div className="qr-placeholder">
-                  {amountError ? (
-                    <span>Fix the amount to update the QR code.</span>
-                  ) : qrError ? (
-                    <span>{qrError}</span>
-                  ) : (
-                    <>
-                      <span className="spinner" aria-hidden="true" />
-                      <span>{qrLoading ? 'Generating QR code…' : 'Preparing QR code…'}</span>
-                    </>
-                  )}
-                </div>
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>{qrLoading ? 'Generating QR code…' : 'Preparing QR code…'}</span>
+                </>
               )}
             </div>
+          )}
+        </div>
 
-            <details className="qr-advanced">
-              <summary>Advanced · request an amount or token</summary>
-              <div className="qr-advanced-body">
-                <label htmlFor="qr-amount">
-                  <span>Amount (optional)</span>
-                  <input
-                    id="qr-amount"
-                    value={amount}
-                    onChange={(event) => {
-                      setAmount(event.target.value);
-                      setActionMessage('');
-                    }}
-                    inputMode="decimal"
-                    placeholder="Any amount"
-                    autoComplete="off"
-                    aria-invalid={amountError ? true : undefined}
-                  />
-                </label>
-                <label htmlFor="qr-asset">
-                  <span>Token (optional)</span>
-                  <select
-                    id="qr-asset"
-                    value={asset}
-                    onChange={(event) => {
-                      setAsset(event.target.value);
-                      setActionMessage('');
-                    }}
-                  >
-                    <option value="">Any token</option>
-                    {assetOptions.map((code) => (
-                      <option key={code} value={code}>
-                        {qrAssetLabel(code)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              {amountError ? (
-                <p className="qr-field-error" role="alert">
-                  {amountError}
-                </p>
-              ) : (
-                <p className="qr-advanced-note">
-                  These details are prefilled for the sender when they scan or upload this
-                  QR image. They can still edit them before sending.
-                </p>
-              )}
-            </details>
-
+        {activeTarget ? (
+          <>
             <div className="qr-summary">
               <span>Payment link</span>
               <code>{link || 'Complete the fields above to generate a link.'}</code>
@@ -2692,54 +3503,50 @@ function ReceiveQrPanel({
             <div className="receive-qr-actions">
               <SocialShareButton
                 className="btn btn-primary btn-sm"
-                title="Pay me on HandlePay"
+                title="Pay me on Fliud"
                 text={receiveShareText}
                 url={link}
-                note="Social apps open with your HandlePay payment link. Use Share QR image to send the QR picture."
+                note="Social apps open with your Fliud payment link. Use Share QR image to send the QR picture."
                 onNotice={setActionMessage}
-                disabled={!link || Boolean(amountError)}
+                disabled={
+                  !link || Boolean(amountError) || actionFlight.activeKey !== null
+                }
               />
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => void shareQrImage()}
-                disabled={!qrDataUrl || Boolean(amountError)}
+                onClick={shareQrImage}
+                disabled={
+                  !qrDataUrl || Boolean(amountError) || actionFlight.activeKey !== null
+                }
+                aria-busy={actionFlight.activeKey === 'share'}
               >
                 <Icon name="share" size={14} />
-                Share QR image
+                {actionFlight.activeKey === 'share' ? 'Sharing…' : 'Share QR image'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  if (!qrDataUrl || !activeTarget) return;
-                  const safeValue = activeTarget.value
-                    .replace(/[^A-Za-z0-9]+/g, '-')
-                    .slice(0, 32);
-                  downloadDataUrl(
-                    qrDataUrl,
-                    `handlepay-${activeTarget.type}-${safeValue || 'qr'}.png`,
-                  );
-                  setActionMessage('QR image downloaded.');
-                }}
-                disabled={!qrDataUrl || Boolean(amountError)}
+                onClick={downloadQrImage}
+                disabled={
+                  !qrDataUrl || Boolean(amountError) || actionFlight.activeKey !== null
+                }
+                aria-busy={actionFlight.activeKey === 'download'}
               >
                 <Icon name="download" size={14} />
-                Download PNG
+                {actionFlight.activeKey === 'download' ? 'Saving…' : 'Download PNG'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  if (!link) return;
-                  void copyTextToClipboard(link)
-                    .then(() => setActionMessage('Payment link copied.'))
-                    .catch(() => setActionMessage('Could not copy the payment link.'));
-                }}
-                disabled={!link || Boolean(amountError)}
+                onClick={copyPaymentLink}
+                disabled={
+                  !link || Boolean(amountError) || actionFlight.activeKey !== null
+                }
+                aria-busy={actionFlight.activeKey === 'copy'}
               >
                 <Icon name="copy" size={14} />
-                Copy link
+                {actionFlight.activeKey === 'copy' ? 'Copying…' : 'Copy link'}
               </button>
             </div>
             {actionMessage ? (
@@ -2750,66 +3557,106 @@ function ReceiveQrPanel({
           </>
         ) : null}
       </div>
-
-      <div className="qr-reader-card">
-        <div className="qr-reader-head">
-          <span className="qr-reader-icon" aria-hidden="true">
-            <Icon name="scan" size={20} />
-          </span>
-          <div>
-            <p className="overline">PAY A QR</p>
-            <h2>Have a payment QR?</h2>
-          </div>
-        </div>
-        <p>
-          Upload a HandlePay QR image from your gallery or screenshots. We&apos;ll check the
-          details and open Send with the identity, amount, and token filled in.
-        </p>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          className="qr-file-input"
-          tabIndex={-1}
-          onChange={(event) => void handleQrFile(event.target.files?.[0])}
-        />
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm qr-upload-button"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={readerBusy}
-        >
-          <Icon name="scan" size={15} />
-          {readerBusy ? 'Reading QR image…' : 'Upload QR image'}
-        </button>
-        {readerError ? (
-          <p className="qr-reader-error" role="alert">
-            {readerError}
-          </p>
-        ) : (
-          <p className="qr-reader-note">
-            Valid HandlePay links prefill Send automatically. You can review and edit every
-            field before sending. Camera scanning is planned for the mobile app.
-          </p>
-        )}
-      </div>
     </div>
   );
 }
 
-export function WalletApp() {
+function SendQrUpload({
+  disabled = false,
+  onScannedLink,
+}: {
+  disabled?: boolean;
+  onScannedLink: (parsed: ParsedPaymentLink) => void;
+}) {
+  const [readerBusy, setReaderBusy] = useState(false);
+  const [readerError, setReaderError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileBusyRef = useRef(false);
+
+  async function handleQrFile(file: File | undefined) {
+    if (!file || fileBusyRef.current) return;
+    fileBusyRef.current = true;
+    setReaderBusy(true);
+    setReaderError('');
+    try {
+      const text = await decodeQrImageFile(file);
+      const parsed = parsePaymentUrl(text);
+      if (!parsed.hasAction) {
+        setReaderError(
+          parsed.issues[0] ?? 'This QR code does not contain a Fliud payment link.',
+        );
+        return;
+      }
+      onScannedLink(parsed);
+    } catch (error) {
+      setReaderError(
+        error instanceof Error ? error.message : 'Could not read that QR image.',
+      );
+    } finally {
+      fileBusyRef.current = false;
+      setReaderBusy(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  return (
+    <div className="send-qr-upload">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        className="qr-file-input"
+        tabIndex={-1}
+        onChange={(event) => void handleQrFile(event.target.files?.[0])}
+      />
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm send-qr-upload-button"
+        onClick={() => fileInputRef.current?.click()}
+        disabled={disabled || readerBusy}
+      >
+        <Icon name="scan" size={15} />
+        {readerBusy ? 'Reading QR image…' : 'Upload payment QR'}
+      </button>
+      <p className="send-qr-upload-note">
+        Upload a Fliud QR image to fill recipient, amount, and token.
+      </p>
+      {readerError ? (
+        <p className="qr-reader-error" role="alert">
+          {readerError}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function WalletApp({
+  theme,
+  onThemeChange,
+}: {
+  theme: 'light' | 'dark';
+  onThemeChange: (theme: 'light' | 'dark') => void;
+}) {
   const { ready, authenticated, login, logout } = usePrivy();
+  const { isOpen: privyModalOpen } = useModalStatus();
   const { user, refreshUser } = useUser();
   const { identityToken: hookIdentityToken } = useIdentityToken();
   const { createWallet } = useCreateWallet();
   const { signRawHash } = useSignRawHash();
   const {
     linkEmail,
+    linkPhone,
     linkGoogle,
+    linkApple,
     linkTwitter,
     linkDiscord,
     linkGithub,
+    linkLinkedIn,
+    linkTiktok,
+    linkInstagram,
+    linkTelegram,
     linkFarcaster,
+    linkOAuth,
   } = useLinkAccount();
   const { unlink: unlinkEmail } = useUnlinkEmail();
   const { unlink: unlinkPhone } = useUnlinkPhone();
@@ -2817,15 +3664,30 @@ export function WalletApp() {
   const { unlink: unlinkTelegram } = useUnlinkTelegram();
   const { unlink: unlinkOAuth } = useUnlinkOAuth();
 
-  const [section, setSection] = useState<Section>('home');
+  const [section, setSection] = useState<Section>(() => readStoredSection());
   const [profile, setProfile] = useState<WalletProfile | null>(null);
   const [balances, setBalances] = useState<WalletBalance[]>([]);
   const [totalUsd, setTotalUsd] = useState(0);
   const [hasUnpricedBalances, setHasUnpricedBalances] = useState(false);
+  const [priceRetryAfterMs, setPriceRetryAfterMs] = useState<number | null>(null);
   const [accountExists, setAccountExists] = useState(false);
+  const [nativeReserve, setNativeReserve] = useState(FALLBACK_NATIVE_RESERVE);
   const [inbox, setInbox] = useState<InboxDeposit[]>([]);
   const [inboxSynced, setInboxSynced] = useState(false);
-  const [inboxFilter, setInboxFilter] = useState<'unclaimed' | 'all'>('unclaimed');
+  const [inboxCounts, setInboxCounts] = useState<WalletInboxCounts>({
+    all: 0,
+    unclaimed: 0,
+    windowEnded: 0,
+  });
+  const [inboxPagination, setInboxPagination] = useState<WalletInboxPagination>({
+    page: 1,
+    pageSize: INBOX_PAGE_SIZE,
+    total: 0,
+    pageCount: 1,
+  });
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxError, setInboxError] = useState<string | null>(null);
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>('unclaimed');
   const [inboxPage, setInboxPage] = useState(1);
   const [expandedActivityId, setExpandedActivityId] = useState<string | null>(null);
   const [activity, setActivity] = useState<WalletActivity[]>([]);
@@ -2836,6 +3698,12 @@ export function WalletApp() {
   const [errorDialog, setErrorDialog] = useState<ErrorDialogState | null>(null);
   const [feePolicy, setFeePolicy] = useState<FeePolicy | null>(null);
   const [claimAllOpen, setClaimAllOpen] = useState(false);
+  const [claimAllTargets, setClaimAllTargets] = useState<InboxDeposit[]>([]);
+  const [claimAllPreparing, setClaimAllPreparing] = useState(false);
+  const [accountReadyNotice, setAccountReadyNotice] = useState<string | null>(null);
+  const [fundingNoticeAddress, setFundingNoticeAddress] = useState<string | null>(null);
+  const [fundingCheckLoading, setFundingCheckLoading] = useState(false);
+  const [fundingCheckMessage, setFundingCheckMessage] = useState('');
   const [portfolioDirection, setPortfolioDirection] = useState<
     'all' | 'sent' | 'received' | 'refundable'
   >('all');
@@ -2846,10 +3714,11 @@ export function WalletApp() {
   const [portfolioPage, setPortfolioPage] = useState(1);
   const [statementMenuOpen, setStatementMenuOpen] = useState(false);
   const [statementPassword, setStatementPassword] = useState('');
-  const [pendingPaymentLink, setPendingPaymentLink] = useState<ParsedPaymentLink | null>(
-    () => readInitialPaymentLink(),
+  const [pendingLaunchLink, setPendingLaunchLink] = useState<ParsedLaunchLink | null>(
+    () => readInitialLaunchLink(),
   );
   const [prefillNotice, setPrefillNotice] = useState('');
+  const [pendingPrefillAsset, setPendingPrefillAsset] = useState<string | null>(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [profileLoading, setProfileLoading] = useState(false);
   const [sending, setSending] = useState(false);
@@ -2857,10 +3726,17 @@ export function WalletApp() {
   const [walletError, setWalletError] = useState('');
   const [walletAddressOverride, setWalletAddressOverride] = useState<string | null>(null);
   const [unlinkingKey, setUnlinkingKey] = useState<string | null>(null);
+  const [pendingUnlink, setPendingUnlink] = useState<PrivyIdentityEntry | null>(null);
   const [fallbackIdentityToken, setFallbackIdentityToken] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState('');
   const [idleLocked, setIdleLocked] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [linkingType, setLinkingType] = useState<string | null>(null);
+  const [loginStarting, setLoginStarting] = useState(false);
+  const [applyingMax, setApplyingMax] = useState(false);
+  const [statementExporting, setStatementExporting] = useState<'csv' | 'pdf' | null>(null);
+  const [idleLockMinutes, setIdleLockMinutes] = useState(() => readIdleLockMinutes());
   const [sendIdentityType, setSendIdentityType] = useState<IdentityTypeName>('email');
   const [lastSendIdentityType, setLastSendIdentityType] = useState<IdentityTypeName>('email');
   const [sendIdentityValue, setSendIdentityValue] = useState('');
@@ -2868,14 +3744,17 @@ export function WalletApp() {
   const [beneficiaries, setBeneficiaries] = useState<Beneficiary[]>([]);
   const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<string | null>(null);
   const [beneficiaryMenuOpen, setBeneficiaryMenuOpen] = useState(false);
+  const [beneficiarySuggestionsOpen, setBeneficiarySuggestionsOpen] = useState(false);
   const [expandedBeneficiaryId, setExpandedBeneficiaryId] = useState<string | null>(null);
   const [saveBeneficiary, setSaveBeneficiary] = useState(false);
   const [showBeneficiarySave, setShowBeneficiarySave] = useState(false);
   const [beneficiaryName, setBeneficiaryName] = useState('');
+  const [beneficiarySearch, setBeneficiarySearch] = useState('');
   const [beneficiaryHelpOpen, setBeneficiaryHelpOpen] = useState(false);
   const [sendAmount, setSendAmount] = useState('');
   const [sendAmountTouched, setSendAmountTouched] = useState(false);
-  const [sendExpiryPreset, setSendExpiryPreset] = useState<ExpiryPreset>('7d');
+  const [sendExpiryPreset, setSendExpiryPreset] =
+    useState<ExpiryPreset>('7d');
   const [sendCustomExpiryDays, setSendCustomExpiryDays] = useState('');
   const [sendExpiryTouched, setSendExpiryTouched] = useState(false);
   const [sendAdvancedOpen, setSendAdvancedOpen] = useState(false);
@@ -2887,26 +3766,25 @@ export function WalletApp() {
   const [sendHoldProgress, setSendHoldProgress] = useState(0);
   const [recipientPreview, setRecipientPreview] = useState<RecipientPreview | null>(null);
   const [recipientPreviewLoading, setRecipientPreviewLoading] = useState(false);
+  const [confirmedRecipientKeys, setConfirmedRecipientKeys] = useState<string[]>(
+    () => readRecipientConfirmations(),
+  );
   const [sentCredentials, setSentCredentials] = useState<Record<string, StoredCredential>>({});
   const [linkedIdentityHashes, setLinkedIdentityHashes] = useState<Map<string, StoredCredential>>(new Map());
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [refundingId, setRefundingId] = useState<string | null>(null);
-  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    localStorage.getItem('handlepay-theme') === 'dark' ? 'dark' : 'light',
-  );
   const [hideBalances, setHideBalances] = useState(() => {
     try {
-      return localStorage.getItem('handlepay-hide-balances') === '1';
+      return localStorage.getItem('fliud-hide-balances') === '1';
     } catch {
       return false;
     }
   });
-
   function toggleHideBalances() {
     setHideBalances((current) => {
       const next = !current;
       try {
-        localStorage.setItem('handlepay-hide-balances', next ? '1' : '0');
+        localStorage.setItem('fliud-hide-balances', next ? '1' : '0');
       } catch {
         // Preference stays in memory when storage is unavailable.
       }
@@ -2915,8 +3793,65 @@ export function WalletApp() {
   }
 
   function handleSignOut() {
+    if (signingOutRef.current || signingOut) return;
+    signingOutRef.current = true;
     setIdleLocked(false);
-    void logout();
+    setSigningOut(true);
+    clearOAuthHistoryMarkers();
+    clearPendingPaymentLink();
+    clearWalletCache();
+    setSection('home');
+    clearStoredSection();
+    resetWalletState();
+    setPendingLaunchLink(null);
+    appliedPaymentLink.current = false;
+    appliedLaunchSection.current = false;
+    autoAuthPaymentLinkAttempted.current = false;
+    void logout().finally(() => {
+      signingOutRef.current = false;
+      setSigningOut(false);
+    });
+  }
+
+  function chooseIdleLockMinutes(minutes: number) {
+    if (!(IDLE_LOCK_OPTIONS as readonly number[]).includes(minutes)) return;
+    setIdleLockMinutes(minutes);
+    writeIdleLockMinutes(minutes);
+  }
+
+  function continueWithPrivyLogin() {
+    if (loginLockRef.current || privyModalOpenRef.current) return;
+    loginLockRef.current = true;
+    setLoginStarting(true);
+    markOAuthHistoryBaseline();
+    setIdleLocked(false);
+    try {
+      Promise.resolve(login()).catch((error: unknown) => {
+        loginLockRef.current = false;
+        setLoginStarting(false);
+        showError(
+          'Could not open sign-in',
+          error,
+          'Could not open the sign-in dialog. Try again.',
+        );
+      });
+    } catch (error) {
+      loginLockRef.current = false;
+      setLoginStarting(false);
+      showError(
+        'Could not open sign-in',
+        error,
+        'Could not open the sign-in dialog. Try again.',
+      );
+      return;
+    }
+    if (loginResetTimer.current !== null) window.clearTimeout(loginResetTimer.current);
+    loginResetTimer.current = window.setTimeout(() => {
+      loginResetTimer.current = null;
+      if (privyModalOpenRef.current) return;
+      loginLockRef.current = false;
+      setLoginStarting(false);
+    }, 1500);
   }
 
   const autoAttemptedUser = useRef<string | null>(null);
@@ -2925,14 +3860,47 @@ export function WalletApp() {
   const assetMenuRef = useRef<HTMLDivElement | null>(null);
   const identityMenuRef = useRef<HTMLDivElement | null>(null);
   const beneficiaryMenuRef = useRef<HTMLDivElement | null>(null);
+  const beneficiarySuggestionsRef = useRef<HTMLDivElement | null>(null);
   const beneficiaryHelpRef = useRef<HTMLSpanElement | null>(null);
   const sendHoldFrame = useRef<number | null>(null);
   const sendHoldTimeout = useRef<number | null>(null);
   const sendHoldStartedAt = useRef<number | null>(null);
   const cacheHydratedFor = useRef<string | null>(null);
   const appliedPaymentLink = useRef(false);
+  const appliedLaunchSection = useRef(false);
+  const autoAuthPaymentLinkAttempted = useRef(false);
   const trustlinesAttemptedFor = useRef<string | null>(null);
   const trustlineSync = useRef<{ address: string; promise: Promise<boolean> } | null>(null);
+  const fundingPromptShownFor = useRef<string | null>(null);
+  const inboxCache = useRef(
+    new Map<string, { response: WalletInbox; fetchedAt: number }>(),
+  );
+  const inboxRequestSeq = useRef(0);
+  const inboxFilterRef = useRef<InboxFilter>('unclaimed');
+  const inboxPageRef = useRef(1);
+  const signingOutRef = useRef(false);
+  const loginLockRef = useRef(false);
+  const loginResetTimer = useRef<number | null>(null);
+  const linkLockRef = useRef(false);
+  const linkCheckTimer = useRef<number | null>(null);
+  const linkCleanupRef = useRef<(() => void) | null>(null);
+  const linkOpenedModalRef = useRef(false);
+  const privyModalOpenRef = useRef(privyModalOpen);
+  const authenticatedRef = useRef(authenticated);
+  const creatingWalletRef = useRef(false);
+  const unlinkingKeyRef = useRef(false);
+  const claimingIdRef = useRef(false);
+  const refundingIdRef = useRef(false);
+  const claimAllPreparingRef = useRef(false);
+  const fundingCheckLoadingRef = useRef(false);
+  const sendingRef = useRef(false);
+  const applyMaxRef = useRef(false);
+  const exportStatementRef = useRef(false);
+  const dialogReceiptFlight = useSingleFlight();
+  inboxFilterRef.current = inboxFilter;
+  inboxPageRef.current = inboxPage;
+  privyModalOpenRef.current = privyModalOpen;
+  authenticatedRef.current = authenticated;
   const identityToken = hookIdentityToken ?? fallbackIdentityToken;
 
   const fallbackAddress = linkedStellarAddress(user?.linkedAccounts);
@@ -2981,12 +3949,14 @@ export function WalletApp() {
     setTotalUsd(next.totalUsd);
     setHasUnpricedBalances(next.hasUnpricedBalances);
     setAccountExists(next.accountExists);
+    setNativeReserve(next.nativeReserve ?? FALLBACK_NATIVE_RESERVE);
+    setPriceRetryAfterMs(next.pricing?.retryAfterMs ?? null);
   }
 
-  function applyInbox(next: InboxDeposit[], synced: boolean) {
+  function applyInbox(next: WalletInbox) {
     setInbox((current) => {
       const previous = new Map(current.map((deposit) => [deposit.deposit_id, deposit]));
-      return next.map((deposit) => {
+      return next.deposits.map((deposit) => {
         const prior = previous.get(deposit.deposit_id);
         if (
           prior &&
@@ -3007,7 +3977,9 @@ export function WalletApp() {
         return deposit;
       });
     });
-    setInboxSynced(synced);
+    setInboxSynced(next.synced);
+    setInboxCounts(next.counts);
+    setInboxPagination(next.pagination);
   }
 
   function applyActivity(next: WalletActivity[], synced: boolean) {
@@ -3077,6 +4049,13 @@ export function WalletApp() {
     if (!deposits.length) return;
     const claimedIds = new Set(deposits.map((deposit) => deposit.deposit_id));
     const claimedAt = String(Math.floor(Date.now() / 1000));
+    const expiredCount = deposits.filter(depositWindowEnded).length;
+    inboxCache.current.clear();
+    setInboxCounts((current) => ({
+      ...current,
+      unclaimed: Math.max(0, current.unclaimed - deposits.length),
+      windowEnded: Math.max(0, current.windowEnded - expiredCount),
+    }));
     setInbox((current) =>
       current.map((deposit) =>
         claimedIds.has(deposit.deposit_id)
@@ -3111,6 +4090,7 @@ export function WalletApp() {
   }
 
   function applyOptimisticRefund(depositId: string, txHash: string) {
+    inboxCache.current.clear();
     setInbox((current) =>
       current.map((deposit) =>
         deposit.deposit_id === depositId
@@ -3155,6 +4135,21 @@ export function WalletApp() {
     setReceiptMessage('');
   }
 
+  function runDialogReceiptAction(
+    key: string,
+    task: () => Promise<string | void>,
+    failureNotice: string,
+  ) {
+    void dialogReceiptFlight.run(key, async () => {
+      try {
+        const notice = await task();
+        if (typeof notice === 'string') setReceiptMessage(notice);
+      } catch {
+        setReceiptMessage(failureNotice);
+      }
+    });
+  }
+
   function clearSendHoldTimers() {
     if (sendHoldFrame.current !== null) {
       cancelAnimationFrame(sendHoldFrame.current);
@@ -3182,6 +4177,23 @@ export function WalletApp() {
 
   function resetWalletState() {
     cancelSendHold();
+    linkCleanupRef.current?.();
+    if (linkCheckTimer.current !== null) {
+      window.clearTimeout(linkCheckTimer.current);
+      linkCheckTimer.current = null;
+    }
+    linkLockRef.current = false;
+    setLinkingType(null);
+    if (loginResetTimer.current !== null) {
+      window.clearTimeout(loginResetTimer.current);
+      loginResetTimer.current = null;
+    }
+    loginLockRef.current = false;
+    setLoginStarting(false);
+    applyMaxRef.current = false;
+    setApplyingMax(false);
+    exportStatementRef.current = false;
+    setStatementExporting(null);
     for (const timer of activityPollTimers.current) window.clearTimeout(timer);
     activityPollTimers.current = [];
     setProfile(null);
@@ -3189,8 +4201,18 @@ export function WalletApp() {
     setTotalUsd(0);
     setHasUnpricedBalances(false);
     setAccountExists(false);
+    setNativeReserve(FALLBACK_NATIVE_RESERVE);
     setInbox([]);
     setInboxSynced(false);
+    setInboxCounts({ all: 0, unclaimed: 0, windowEnded: 0 });
+    setInboxPagination({
+      page: 1,
+      pageSize: INBOX_PAGE_SIZE,
+      total: 0,
+      pageCount: 1,
+    });
+    setInboxLoading(false);
+    setInboxError(null);
     setInboxFilter('unclaimed');
     setInboxPage(1);
     setExpandedActivityId(null);
@@ -3202,6 +4224,12 @@ export function WalletApp() {
     setErrorDialog(null);
     setFeePolicy(null);
     setClaimAllOpen(false);
+    setClaimAllTargets([]);
+    setClaimAllPreparing(false);
+    setAccountReadyNotice(null);
+    setFundingNoticeAddress(null);
+    setFundingCheckLoading(false);
+    setFundingCheckMessage('');
     setClaimingId(null);
     setRefundingId(null);
     setPortfolioDirection('all');
@@ -3213,6 +4241,7 @@ export function WalletApp() {
     setStatementMenuOpen(false);
     setStatementPassword('');
     setPrefillNotice('');
+    setPendingPrefillAsset(null);
     setProfileLoaded(false);
     setProfileLoading(false);
     setWalletError('');
@@ -3229,10 +4258,12 @@ export function WalletApp() {
     setBeneficiaries([]);
     setSelectedBeneficiaryId(null);
     setBeneficiaryMenuOpen(false);
+    setBeneficiarySuggestionsOpen(false);
     setExpandedBeneficiaryId(null);
     setSaveBeneficiary(false);
     setShowBeneficiarySave(false);
     setBeneficiaryName('');
+    setBeneficiarySearch('');
     setBeneficiaryHelpOpen(false);
     setSendAmountTouched(false);
     setSendExpiryTouched(false);
@@ -3245,18 +4276,69 @@ export function WalletApp() {
     cacheHydratedFor.current = null;
     trustlinesAttemptedFor.current = null;
     trustlineSync.current = null;
+    fundingPromptShownFor.current = null;
+    inboxCache.current.clear();
+    inboxRequestSeq.current += 1;
   }
 
   useEffect(() => {
+    writeStoredSection(section);
+  }, [section]);
+
+  useEffect(() => {
+    if (!privyModalOpen) return;
+    linkOpenedModalRef.current = true;
+    linkCleanupRef.current?.();
+    if (linkCheckTimer.current !== null) {
+      window.clearTimeout(linkCheckTimer.current);
+      linkCheckTimer.current = null;
+    }
+    linkLockRef.current = false;
+    setLinkingType(null);
+    if (loginResetTimer.current !== null) {
+      window.clearTimeout(loginResetTimer.current);
+      loginResetTimer.current = null;
+    }
+    loginLockRef.current = false;
+    setLoginStarting(false);
+  }, [privyModalOpen]);
+
+  useEffect(() => {
     if (!ready || !authenticated) return;
-    if (sending || claimingId !== null || refundingId !== null || creatingWallet) return;
+    cleanupOAuthHistory();
+  }, [ready, authenticated]);
+
+  useEffect(
+    () => () => {
+      linkCleanupRef.current?.();
+      if (linkCheckTimer.current !== null) window.clearTimeout(linkCheckTimer.current);
+      if (loginResetTimer.current !== null) window.clearTimeout(loginResetTimer.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!ready || !authenticated) return;
+    if (
+      sending ||
+      claimingId !== null ||
+      refundingId !== null ||
+      creatingWallet ||
+      claimAllPreparing ||
+      unlinkingKey !== null ||
+      linkingType !== null ||
+      signingOut
+    ) {
+      return;
+    }
+    const idleLockMs = idleLockMinutes * 60 * 1000;
     let lastActivity = Date.now();
     let timeoutId: number | null = null;
     let cancelled = false;
 
     function lockIfIdle() {
       if (cancelled) return;
-      if (Date.now() - lastActivity < IDLE_LOCK_MS) {
+      if (Date.now() - lastActivity < idleLockMs) {
         scheduleLock();
         return;
       }
@@ -3266,7 +4348,7 @@ export function WalletApp() {
 
     function scheduleLock() {
       if (timeoutId !== null) window.clearTimeout(timeoutId);
-      const remaining = Math.max(0, IDLE_LOCK_MS - (Date.now() - lastActivity));
+      const remaining = Math.max(0, idleLockMs - (Date.now() - lastActivity));
       timeoutId = window.setTimeout(lockIfIdle, remaining);
     }
 
@@ -3305,7 +4387,20 @@ export function WalletApp() {
       }
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [ready, authenticated, logout, sending, claimingId, refundingId, creatingWallet]);
+  }, [
+    ready,
+    authenticated,
+    logout,
+    sending,
+    claimingId,
+    refundingId,
+    creatingWallet,
+    claimAllPreparing,
+    unlinkingKey,
+    linkingType,
+    signingOut,
+    idleLockMinutes,
+  ]);
 
   useEffect(() => {
     if (!ready || !authenticated || !address || !accountExists || !identityToken) {
@@ -3331,11 +4426,6 @@ export function WalletApp() {
       active = false;
     };
   }, [ready, authenticated, address, accountExists, identityToken]);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('handlepay-theme', theme);
-  }, [theme]);
 
   useEffect(() => {
     if (!sendSuccess) return;
@@ -3369,6 +4459,143 @@ export function WalletApp() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [errorDialog]);
+
+  useEffect(() => {
+    if (!accountReadyNotice) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAccountReadyNotice(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [accountReadyNotice]);
+
+  useEffect(() => {
+    if (config.stellarNetwork !== 'public') return;
+    if (!ready || !authenticated || !profileLoaded || profileLoading) return;
+    if (!address || accountExists || walletError || creatingWallet) return;
+    if (fundingPromptShownFor.current === address) return;
+    fundingPromptShownFor.current = address;
+    setFundingCheckMessage('');
+    setFundingNoticeAddress(address);
+  }, [
+    ready,
+    authenticated,
+    profileLoaded,
+    profileLoading,
+    address,
+    accountExists,
+    walletError,
+    creatingWallet,
+  ]);
+
+  useEffect(() => {
+    if (!accountExists) return;
+    setFundingNoticeAddress(null);
+    setFundingCheckLoading(false);
+    setFundingCheckMessage('');
+  }, [accountExists]);
+
+  useEffect(() => {
+    if (config.stellarNetwork !== 'public') return;
+    if (!ready || !authenticated || !profileLoaded || profileLoading) return;
+    if (!identityToken || !address || accountExists || walletError || creatingWallet) return;
+    let active = true;
+    let polling = false;
+    const pollFunding = async () => {
+      if (!active || polling || document.visibilityState === 'hidden') return;
+      polling = true;
+      try {
+        const next = await getWalletBalances(identityToken);
+        if (active) applyBalances(next);
+      } catch {
+        // Transient failures retry on the next check.
+      } finally {
+        polling = false;
+      }
+    };
+    if (fundingNoticeAddress) void pollFunding();
+    const interval = fundingNoticeAddress
+      ? window.setInterval(() => void pollFunding(), 5000)
+      : null;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') void pollFunding();
+    };
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', onFocusOrVisible);
+    return () => {
+      active = false;
+      if (interval !== null) window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('focus', onFocusOrVisible);
+    };
+  }, [
+    ready,
+    authenticated,
+    profileLoaded,
+    profileLoading,
+    identityToken,
+    address,
+    accountExists,
+    walletError,
+    creatingWallet,
+    fundingNoticeAddress,
+  ]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || !identityToken || !address) return;
+    if (priceRetryAfterMs === null) return;
+    const token = identityToken;
+    const initialDelay = priceRetryAfterMs;
+    let active = true;
+    let polling = false;
+    let timer: number | null = null;
+    function schedule(delay: number) {
+      if (!active) return;
+      if (timer !== null) window.clearTimeout(timer);
+      const wait = Math.min(Math.max(delay, 1_000), 60_000);
+      timer = window.setTimeout(() => {
+        void pollQuotes();
+      }, wait);
+    }
+    async function pollQuotes() {
+      timer = null;
+      if (!active || polling || document.visibilityState === 'hidden') return;
+      polling = true;
+      try {
+        const next = await getWalletBalances(token);
+        if (!active) return;
+        applyBalances(next);
+        const retry = next.pricing?.retryAfterMs;
+        if (retry !== null && retry !== undefined) schedule(retry);
+      } catch {
+        schedule(Math.max(initialDelay, 10_000));
+      } finally {
+        polling = false;
+      }
+    }
+    schedule(initialDelay);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== 'visible' || polling) return;
+      schedule(1_000);
+    };
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', onFocusOrVisible);
+    return () => {
+      active = false;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('focus', onFocusOrVisible);
+    };
+  }, [ready, authenticated, identityToken, address, priceRetryAfterMs]);
+
+  useEffect(() => {
+    if (!fundingNoticeAddress) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFundingNoticeAddress(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fundingNoticeAddress]);
 
   useEffect(() => {
     const value = sendIdentityValue.trim();
@@ -3407,6 +4634,7 @@ export function WalletApp() {
             bio: null,
             profileUrl: null,
             note: 'Recipient details could not be loaded right now. Double-check the identity before sending.',
+            status: 'error',
             resolution: null,
             resolvedIdentity: null,
             resolutionMatches: null,
@@ -3440,6 +4668,11 @@ export function WalletApp() {
 
   function applyPaymentLinkPrefill(parsed: ParsedPaymentLink) {
     const notices = [...parsed.issues];
+    if (parsed.network && parsed.network !== config.stellarNetwork) {
+      notices.push(
+        `This payment link was created for ${networkDisplayName(parsed.network)}, but this wallet is on ${networkDisplayName(config.stellarNetwork)}. Check the network before sending.`,
+      );
+    }
     if (parsed.identityType) {
       setSendIdentityType(parsed.identityType);
       setSendIdentityValue(parsed.identityValue);
@@ -3447,20 +4680,24 @@ export function WalletApp() {
       setSelectedBeneficiaryId(null);
       setIdentityMenuOpen(false);
       setBeneficiaryMenuOpen(false);
+      setBeneficiarySuggestionsOpen(false);
     } else {
       setSendIdentityValue('');
       setSendIdentityTouched(true);
     }
     setSendAmount(parsed.amount ?? '');
     setSendAmountTouched(parsed.amount !== null);
+    setPendingPrefillAsset(null);
     if (parsed.asset) {
       const match = findSendBalanceByAssetCode(parsed.asset);
       if (match) {
         setSendAssetKey(match.asset);
-      } else {
+      } else if (profileLoaded) {
         notices.push(
           `Token ${parsed.asset} is not available in your wallet. Choose a token you hold before sending.`,
         );
+      } else {
+        setPendingPrefillAsset(parsed.asset);
       }
     }
     setRecipientPreview(null);
@@ -3475,32 +4712,63 @@ export function WalletApp() {
         ? notices.join(' ')
         : 'Payment details loaded from the QR code. Review them before sending.',
     );
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
-  useEffect(() => {
-    if (
-      !pendingPaymentLink ||
-      !ready ||
-      !authenticated ||
-      !profileLoaded ||
-      !address
-    ) {
+  useLayoutEffect(() => {
+    if (!pendingLaunchLink || !ready || !authenticated) return;
+    if (pendingLaunchLink.payment) {
+      if (appliedPaymentLink.current) return;
+      appliedPaymentLink.current = true;
+      const parsed = pendingLaunchLink.payment;
+      setPendingLaunchLink(null);
+      clearPendingPaymentLink();
+      applyPaymentLinkPrefill(parsed);
       return;
     }
-    if (appliedPaymentLink.current) return;
-    appliedPaymentLink.current = true;
-    const parsed = pendingPaymentLink;
-    setPendingPaymentLink(null);
-    applyPaymentLinkPrefill(parsed);
-    // sendableBalances is read so a QR token can match balances loaded with the profile.
+    if (!pendingLaunchLink.section || appliedLaunchSection.current) return;
+    appliedLaunchSection.current = true;
+    const target = pendingLaunchLink.section;
+    setPendingLaunchLink(null);
+    clearPendingPaymentLink();
+    setSection(target);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    // applyPaymentLinkPrefill closes over current balance state for immediate matches.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPaymentLink, ready, authenticated, profileLoaded, address, sendableBalances]);
+  }, [pendingLaunchLink, ready, authenticated]);
+
+  useEffect(() => {
+    if (!pendingPrefillAsset) return;
+    if (sendableBalances.length) {
+      const match = findSendBalanceByAssetCode(pendingPrefillAsset);
+      if (match) {
+        setSendAssetKey(match.asset);
+        setPendingPrefillAsset(null);
+        return;
+      }
+    }
+    if (!profileLoaded) return;
+    const missingAsset = pendingPrefillAsset;
+    setPendingPrefillAsset(null);
+    setPrefillNotice((current) =>
+      [
+        current,
+        `Token ${missingAsset} is not available in your wallet. Choose a token you hold before sending.`,
+      ]
+        .filter(Boolean)
+        .join(' '),
+    );
+    // Balance shape drives reconciliation; helper reads the same current balances.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPrefillAsset, sendableBalances, profileLoaded]);
 
   useEffect(() => {
     if (!claimAllOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && claimingId === null) setClaimAllOpen(false);
+      if (event.key === 'Escape' && claimingId === null) {
+        setClaimAllOpen(false);
+        setClaimAllTargets([]);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -3555,16 +4823,14 @@ export function WalletApp() {
     setMessage('');
     void getWalletProfile(identityToken)
       .then(async (nextProfile) => {
-        const [nextBalances, nextInbox, nextActivity, nextFees] = await Promise.all([
+        const [nextBalances, nextActivity, nextFees] = await Promise.all([
           getWalletBalances(identityToken),
-          getWalletInbox(identityToken),
           getWalletActivity(identityToken),
           getFeePolicy(identityToken).catch(() => null),
         ]);
         if (!active) return;
         setProfile(nextProfile);
         applyBalances(nextBalances);
-        applyInbox(nextInbox.deposits, nextInbox.synced);
         applyActivity(nextActivity.activity, nextActivity.synced);
         if (nextFees) setFeePolicy(nextFees);
       })
@@ -3584,6 +4850,21 @@ export function WalletApp() {
   }, [ready, authenticated, identityToken]);
 
   useEffect(() => {
+    if (!ready || !authenticated || !identityToken || !profileLoaded || profileLoading) {
+      return;
+    }
+    void loadInboxPage(identityToken, inboxFilter, inboxPage);
+  }, [
+    ready,
+    authenticated,
+    identityToken,
+    profileLoaded,
+    profileLoading,
+    inboxFilter,
+    inboxPage,
+  ]);
+
+  useEffect(() => {
     if (!authenticated || !address) return;
     if (cacheHydratedFor.current === address) return;
     cacheHydratedFor.current = address;
@@ -3592,8 +4873,15 @@ export function WalletApp() {
     if (!balances.length && !inbox.length && !activity.length) {
       if (cached.balances) applyBalances(cached.balances);
       if (cached.inbox) {
-        setInbox(cached.inbox.deposits);
-        setInboxSynced(cached.inbox.synced);
+        const filter = cached.inboxFilter ?? 'unclaimed';
+        const page = cached.inbox.pagination.page;
+        setInboxFilter(filter);
+        setInboxPage(page);
+        applyInbox(cached.inbox);
+        inboxCache.current.set(`${filter}:${page}`, {
+          response: cached.inbox,
+          fetchedAt: 0,
+        });
       }
       if (cached.activity.length) setActivity(cached.activity);
       setActivitySynced(cached.activitySynced);
@@ -3631,8 +4919,11 @@ export function WalletApp() {
         balances,
         totalUsd,
         hasUnpricedBalances,
+        nativeReserve,
       },
-      inbox: { synced: inboxSynced, deposits: inbox },
+      inbox: { synced: inboxSynced, deposits: inbox, counts: inboxCounts, pagination: inboxPagination },
+      inboxFilter,
+      inboxPage,
       activity,
       activitySynced,
       feePolicy,
@@ -3648,8 +4939,13 @@ export function WalletApp() {
     totalUsd,
     hasUnpricedBalances,
     accountExists,
+    nativeReserve,
     inbox,
     inboxSynced,
+    inboxCounts,
+    inboxPagination,
+    inboxFilter,
+    inboxPage,
     activity,
     activitySynced,
     feePolicy,
@@ -3707,8 +5003,19 @@ export function WalletApp() {
     }
   }
 
+  async function getBalancesAfterActivation(token: string, activated: boolean) {
+    let latest = await getWalletBalances(token);
+    const retries = activated ? 10 : 3;
+    for (let attempt = 0; attempt < retries && !latest.accountExists; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      latest = await getWalletBalances(token);
+    }
+    return latest;
+  }
+
   async function provisionStellarWallet() {
-    if (creatingWallet) return;
+    if (creatingWalletRef.current || creatingWallet) return;
+    creatingWalletRef.current = true;
     setCreatingWallet(true);
     setWalletError('');
     setMessage('');
@@ -3722,37 +5029,48 @@ export function WalletApp() {
       );
     } catch (error) {
       setWalletError(
-        error instanceof Error ? error.message : 'Could not create your Stellar wallet.',
+        error instanceof Error ? error.message : 'Could not create your wallet.',
       );
+      creatingWalletRef.current = false;
       setCreatingWallet(false);
       return;
     }
 
     try {
       await refreshUserSafely();
+      let activated = false;
       if (config.stellarNetwork === 'testnet') {
-        await ensureAccountForTransaction(createdAddress).catch(() => false);
+        activated = await ensureAccountForTransaction(createdAddress).catch(() => false);
       }
-      const token = identityToken;
-      if (!token) return;
+      const token =
+        (await getIdentityToken().catch(() => null)) ?? identityToken;
+      if (!token) {
+        throw new Error('Sign in again to finish setting up your wallet.');
+      }
       try {
         await registerWallet(token, createdAddress);
       } catch {
-        // /api/me also reconciles the linked Privy wallet on the next load.
+        // /api/me reconciles the linked Privy wallet below.
       }
-      const [nextProfile, nextBalances, nextInbox, nextActivity, nextFees] =
+      const nextProfile = await getWalletProfile(token).catch(() => null);
+      if (nextProfile) setProfile(nextProfile);
+      if (activated) {
+        await prepareAutoTrustlines(createdAddress).catch(() => false);
+      }
+      const [nextBalances, nextActivity, nextFees] =
         await Promise.all([
-          getWalletProfile(token).catch(() => null),
-          getWalletBalances(token),
-          getWalletInbox(token),
+          getBalancesAfterActivation(token, activated),
           getWalletActivity(token).catch(() => null),
           getFeePolicy(token).catch(() => null),
         ]);
-      if (nextProfile) setProfile(nextProfile);
       applyBalances(nextBalances);
-      applyInbox(nextInbox.deposits, nextInbox.synced);
       if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
       if (nextFees) setFeePolicy(nextFees);
+      inboxCache.current.clear();
+      await loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
+      if (activated && config.stellarNetwork === 'testnet') {
+        setAccountReadyNotice(createdAddress);
+      }
     } catch (error) {
       showError(
         'Wallet created, but refresh failed',
@@ -3760,6 +5078,7 @@ export function WalletApp() {
         'Your wallet was created, but account details could not be refreshed.',
       );
     } finally {
+      creatingWalletRef.current = false;
       setCreatingWallet(false);
     }
   }
@@ -3837,10 +5156,14 @@ export function WalletApp() {
         !beneficiaryMenuRef.current.contains(event.target)
       ) {
         setBeneficiaryMenuOpen(false);
+        setBeneficiarySearch('');
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setBeneficiaryMenuOpen(false);
+      if (event.key === 'Escape') {
+        setBeneficiaryMenuOpen(false);
+        setBeneficiarySearch('');
+      }
     };
     document.addEventListener('mousedown', closeOnOutsideClick);
     document.addEventListener('keydown', closeOnEscape);
@@ -3849,6 +5172,28 @@ export function WalletApp() {
       document.removeEventListener('keydown', closeOnEscape);
     };
   }, [beneficiaryMenuOpen]);
+
+  useEffect(() => {
+    if (!beneficiarySuggestionsOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (
+        beneficiarySuggestionsRef.current &&
+        event.target instanceof Node &&
+        !beneficiarySuggestionsRef.current.contains(event.target)
+      ) {
+        setBeneficiarySuggestionsOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBeneficiarySuggestionsOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [beneficiarySuggestionsOpen]);
 
   useEffect(() => {
     if (!beneficiaryHelpOpen) return;
@@ -3876,6 +5221,8 @@ export function WalletApp() {
     setAssetMenuOpen(false);
     setIdentityMenuOpen(false);
     setBeneficiaryMenuOpen(false);
+    setBeneficiarySuggestionsOpen(false);
+    setBeneficiarySearch('');
     setBeneficiaryHelpOpen(false);
     cancelSendHold();
   }, [section]);
@@ -3930,6 +5277,43 @@ export function WalletApp() {
         'Could not copy',
         'Could not copy to the clipboard. Select the text manually instead.',
       );
+    }
+  }
+
+  function openFundingNotice() {
+    if (!address) return;
+    setFundingCheckMessage('');
+    setFundingNoticeAddress(address);
+  }
+
+  function walletActivationBlocked() {
+    if (!mainnetNeedsFunding) return false;
+    openFundingNotice();
+    return true;
+  }
+
+  async function checkFundingStatus() {
+    if (!identityToken || fundingCheckLoadingRef.current || fundingCheckLoading) return;
+    fundingCheckLoadingRef.current = true;
+    setFundingCheckLoading(true);
+    setFundingCheckMessage('');
+    try {
+      const next = await getWalletBalances(identityToken);
+      applyBalances(next);
+      if (!next.accountExists) {
+        setFundingCheckMessage(
+          "No active account yet. We'll keep checking automatically. Newly funded wallets can take a few seconds to appear.",
+        );
+      }
+    } catch (error) {
+      showError(
+        'Could not check wallet',
+        error,
+        'Could not refresh your wallet balance. Try again in a moment.',
+      );
+    } finally {
+      fundingCheckLoadingRef.current = false;
+      setFundingCheckLoading(false);
     }
   }
 
@@ -3999,44 +5383,106 @@ export function WalletApp() {
     );
   }
 
+  async function loadInboxPage(
+    token: string,
+    filter: InboxFilter,
+    page: number,
+    options: { force?: boolean } = {},
+  ) {
+    const key = `${filter}:${page}`;
+    const cached = inboxCache.current.get(key);
+    const isCurrentView = () =>
+      filter === inboxFilterRef.current && page === inboxPageRef.current;
+    if (cached) {
+      if (isCurrentView()) {
+        applyInbox(cached.response);
+        setInboxError(null);
+        setInboxLoading(false);
+      }
+      if (!options.force && Date.now() - cached.fetchedAt < 15_000) return;
+    } else if (isCurrentView()) {
+      setInboxLoading(true);
+      setInboxError(null);
+    }
+    const requestSeq = ++inboxRequestSeq.current;
+    try {
+      const response = normalizeWalletInbox(
+        await getWalletInbox(token, {
+          filter,
+          page,
+          pageSize: INBOX_PAGE_SIZE,
+        }),
+      );
+      if (!response) throw new Error('Invalid inbox response');
+      const entry = { response, fetchedAt: Date.now() };
+      inboxCache.current.set(key, entry);
+      inboxCache.current.set(`${filter}:${response.pagination.page}`, entry);
+      if (requestSeq !== inboxRequestSeq.current) return;
+      if (!isCurrentView()) return;
+      applyInbox(response);
+      setInboxError(null);
+      if (response.pagination.page !== inboxPageRef.current) {
+        setInboxPage(response.pagination.page);
+      }
+    } catch {
+      if (requestSeq === inboxRequestSeq.current && isCurrentView() && !cached) {
+        setInboxError('Could not load this page. Check your connection and try again.');
+      }
+    } finally {
+      if (requestSeq === inboxRequestSeq.current) {
+        setInboxLoading(false);
+      }
+    }
+  }
+
   async function refreshWallet(token: string) {
-    const [nextBalances, nextInbox, nextActivity, nextFees] = await Promise.all([
+    const filter = inboxFilterRef.current;
+    const page = inboxPageRef.current;
+    const [nextBalances, nextActivity, nextFees] = await Promise.all([
       getWalletBalances(token),
-      getWalletInbox(token),
       getWalletActivity(token),
       getFeePolicy(token).catch(() => null),
     ]);
     applyBalances(nextBalances);
-    applyInbox(nextInbox.deposits, nextInbox.synced);
     applyActivity(nextActivity.activity, nextActivity.synced);
     if (nextFees) setFeePolicy(nextFees);
+    await loadInboxPage(token, filter, page, { force: true });
   }
 
   async function syncAccountState(tokenOverride?: string | null) {
     const token = tokenOverride ?? identityToken;
     if (!token) return;
-    const [nextProfile, nextBalances, nextInbox, nextActivity, nextFees] =
+    const [nextProfile, nextBalances, nextActivity, nextFees] =
       await Promise.all([
         getWalletProfile(token).catch(() => null),
         getWalletBalances(token).catch(() => null),
-        getWalletInbox(token).catch(() => null),
         getWalletActivity(token).catch(() => null),
         getFeePolicy(token).catch(() => null),
       ]);
     if (nextProfile) setProfile(nextProfile);
     if (nextBalances) applyBalances(nextBalances);
-    if (nextInbox) applyInbox(nextInbox.deposits, nextInbox.synced);
     if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
     if (nextFees) setFeePolicy(nextFees);
+    inboxCache.current.clear();
+    await loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
+  }
+
+  function confirmUnlinkIdentity() {
+    const entry = pendingUnlink;
+    if (!entry || unlinkingKey !== null) return;
+    setPendingUnlink(null);
+    void unlinkIdentity(entry);
   }
 
   async function unlinkIdentity(entry: PrivyIdentityEntry) {
     const account = entry.account;
     if (!account || typeof account.type !== 'string') return;
     const key = `${entry.type}:${entry.value}`;
-    if (unlinkingKey) return;
+    if (unlinkingKeyRef.current || unlinkingKey) return;
+    unlinkingKeyRef.current = true;
     setUnlinkingKey(key);
     setMessage('');
+    let unlinked = false;
     try {
       if (entry.type === 'email' && typeof account.address === 'string') {
         await unlinkEmail({ address: account.address });
@@ -4044,11 +5490,17 @@ export function WalletApp() {
         await unlinkPhone({ phoneNumber: account.phoneNumber });
       } else if (entry.type === 'farcaster' && typeof account.fid === 'number') {
         await unlinkFarcaster({ fid: account.fid });
-      } else if (
-        entry.type === 'telegram' &&
-        typeof account.telegram_user_id === 'string'
-      ) {
-        await unlinkTelegram({ telegramUserId: account.telegram_user_id });
+      } else if (entry.type === 'telegram') {
+        const telegramUserId =
+          typeof account.telegramUserId === 'string'
+            ? account.telegramUserId
+            : typeof account.telegram_user_id === 'string'
+              ? account.telegram_user_id
+              : null;
+        if (!telegramUserId) {
+          throw new Error('This Telegram account cannot be unlinked from this screen.');
+        }
+        await unlinkTelegram({ telegramUserId });
       } else {
         const provider = UNLINK_OAUTH_PROVIDERS[entry.type];
         if (!provider || typeof account.subject !== 'string') {
@@ -4057,14 +5509,23 @@ export function WalletApp() {
         await unlinkOAuth({ provider, subject: account.subject });
       }
       await refreshUserSafely();
-      const freshToken =
-        (await getIdentityToken().catch(() => null)) ?? identityToken;
-      await syncAccountState(freshToken);
+      unlinked = true;
       setMessage(`${displayIdentity(entry.type)} account unlinked.`);
     } catch (error) {
       showError('Could not unlink account', error, 'Could not unlink this account.');
     } finally {
+      unlinkingKeyRef.current = false;
       setUnlinkingKey(null);
+    }
+    if (unlinked) {
+      void (async () => {
+        const freshToken =
+          (await getIdentityToken().catch(() => null)) ?? identityToken;
+        if (!freshToken || signingOutRef.current || !authenticatedRef.current) return;
+        await syncAccountState(freshToken);
+      })().catch(() => {
+        // The unlink is already complete; reconciliation retries on the next sync.
+      });
     }
   }
 
@@ -4073,6 +5534,9 @@ export function WalletApp() {
       showError('Sign in required', 'Sign in and finish wallet setup first.');
       return;
     }
+    if (walletActivationBlocked()) return;
+    if (claimingIdRef.current || claimingId !== null) return;
+    claimingIdRef.current = true;
     setClaimingId(deposit.deposit_id);
     setActionSuccess(null);
     try {
@@ -4120,6 +5584,7 @@ export function WalletApp() {
           },
         ],
       });
+      setClaimingId(null);
       try {
         await refreshWallet(identityToken);
       } catch {
@@ -4129,6 +5594,7 @@ export function WalletApp() {
     } catch (error) {
       showError('Payment could not be claimed', error, 'Payment could not be claimed.');
     } finally {
+      claimingIdRef.current = false;
       setClaimingId(null);
     }
   }
@@ -4138,7 +5604,8 @@ export function WalletApp() {
       showError('Sign in required', 'Sign in and finish wallet setup first.');
       return;
     }
-    if (refundingId !== null) return;
+    if (walletActivationBlocked()) return;
+    if (refundingIdRef.current || refundingId !== null) return;
     if (
       item.kind === 'transfer' ||
       item.kind === 'claim' ||
@@ -4150,6 +5617,7 @@ export function WalletApp() {
       );
       return;
     }
+    refundingIdRef.current = true;
     setRefundingId(item.deposit_id);
     setActionSuccess(null);
     try {
@@ -4206,6 +5674,7 @@ export function WalletApp() {
         txHash: result.txHash,
         groups: [{ symbol, amount: refunded, fee }],
       });
+      setRefundingId(null);
       try {
         await refreshWallet(identityToken);
       } catch {
@@ -4232,8 +5701,32 @@ export function WalletApp() {
         );
       }
     } finally {
+      refundingIdRef.current = false;
       setRefundingId(null);
     }
+  }
+
+  async function ensureClaimAllFeeSupported(
+    targets: InboxDeposit[],
+    feeRecipient: string,
+  ) {
+    const unsupported = await getUnsupportedFeeRecipientTokens(
+      feeRecipient,
+      targets.map((target) => target.token_address),
+    );
+    if (!unsupported.length) return;
+    const missing = new Set(unsupported);
+    const symbols = Array.from(
+      new Set(
+        targets
+          .filter((target) => missing.has(target.token_address))
+          .map(assetSymbol),
+      ),
+    );
+    const label = symbols.join(', ') || 'this token';
+    throw new Error(
+      `Claim all cannot collect its fee for ${label} because the fee account cannot receive ${symbols.length > 1 ? 'those tokens' : label}. Claim each payment individually instead. Single claims are free.`,
+    );
   }
 
   async function openClaimAll() {
@@ -4241,6 +5734,7 @@ export function WalletApp() {
       showError('Sign in required', 'Sign in and finish wallet setup first.');
       return;
     }
+    if (walletActivationBlocked()) return;
     if (!config.batchId) {
       showError(
         'Claim all unavailable',
@@ -4248,52 +5742,110 @@ export function WalletApp() {
       );
       return;
     }
-    const targets = inbox.filter(
-      (deposit) => !deposit.consumed && deposit.claimable,
-    );
-    if (targets.length < 2) {
-      showError('Nothing to claim all', 'There are no multiple payments to claim right now.');
+    if (
+      claimAllPreparingRef.current ||
+      claimAllPreparing ||
+      claimingIdRef.current ||
+      claimingId !== null
+    ) {
       return;
     }
-    const activeFees = await ensureFeePolicy(identityToken);
-    if (!activeFees?.feeRecipient) {
-      showError(
-        'Claim all unavailable',
-        'Claim all is unavailable because the fee quote could not be loaded. Individual claims are still free.',
+    claimAllPreparingRef.current = true;
+    setClaimAllPreparing(true);
+    try {
+      const claimable = await getWalletClaimableInbox(identityToken);
+      const targets = claimable.deposits.filter(
+        (deposit) => !deposit.consumed && deposit.claimable,
       );
-      return;
+      if (targets.length < 2) {
+        showError('Nothing to claim all', 'There are no multiple payments to claim right now.');
+        return;
+      }
+      const activeFees = await ensureFeePolicy(identityToken);
+      if (!activeFees?.feeRecipient) {
+        showError(
+          'Claim all unavailable',
+          'Claim all is unavailable because the fee quote could not be loaded. Individual claims are still free.',
+        );
+        return;
+      }
+      try {
+        await ensureClaimAllFeeSupported(targets, activeFees.feeRecipient);
+      } catch (error) {
+        showError(
+          'Claim all unavailable',
+          error,
+          'Claim all is unavailable right now. Individual claims are still free.',
+        );
+        return;
+      }
+      setClaimAllTargets(targets);
+      setClaimAllOpen(true);
+    } catch (error) {
+      showError(
+        'Could not load payments',
+        error,
+        'Could not load payments to claim all. Try again in a moment.',
+      );
+    } finally {
+      claimAllPreparingRef.current = false;
+      setClaimAllPreparing(false);
     }
-    setClaimAllOpen(true);
   }
 
   async function claimAllDeposits() {
+    if (claimingIdRef.current || claimingId !== null) return;
+    claimingIdRef.current = true;
+    setClaimingId('all');
+    try {
     if (!identityToken || !address) {
       setClaimAllOpen(false);
+      setClaimAllTargets([]);
       showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    if (walletActivationBlocked()) {
+      setClaimAllOpen(false);
+      setClaimAllTargets([]);
       return;
     }
     if (!config.batchId) {
       setClaimAllOpen(false);
+      setClaimAllTargets([]);
       showError(
         'Claim all unavailable',
         'Claim all is not available on this network yet. Individual claims are still free.',
       );
       return;
     }
-    const targets = inbox.filter(
+    const targets = claimAllTargets.filter(
       (deposit) => !deposit.consumed && deposit.claimable,
     );
     if (targets.length < 2) {
       setClaimAllOpen(false);
+      setClaimAllTargets([]);
       showError('Nothing to claim all', 'There are no multiple payments to claim right now.');
       return;
     }
     const activeFees = feePolicy ?? (await ensureFeePolicy(identityToken));
     if (!activeFees?.feeRecipient) {
       setClaimAllOpen(false);
+      setClaimAllTargets([]);
       showError(
         'Claim all unavailable',
         'Claim all is unavailable because the fee quote could not be loaded. Individual claims are still free.',
+      );
+      return;
+    }
+    try {
+      await ensureClaimAllFeeSupported(targets, activeFees.feeRecipient);
+    } catch (error) {
+      setClaimAllOpen(false);
+      setClaimAllTargets([]);
+      showError(
+        'Claim all unavailable',
+        error,
+        'Claim all is unavailable right now. Individual claims are still free.',
       );
       return;
     }
@@ -4365,6 +5917,8 @@ export function WalletApp() {
               : null,
         })),
       });
+      setClaimingId(null);
+      setClaimAllTargets([]);
       try {
         await refreshWallet(identityToken);
       } catch {
@@ -4374,6 +5928,12 @@ export function WalletApp() {
     } catch (error) {
       showError('Claim all failed', error, 'Payments could not be claimed.');
     } finally {
+      setClaimAllTargets([]);
+      setClaimingId(null);
+    }
+    } finally {
+      claimingIdRef.current = false;
+      setClaimAllTargets([]);
       setClaimingId(null);
     }
   }
@@ -4387,10 +5947,48 @@ export function WalletApp() {
     setSendIdentityValue(displayIdentityValue(identity.type, identity.value));
     setSendIdentityTouched(true);
     setSendState('');
+    setSaveBeneficiary(false);
+    setBeneficiaryName('');
+    setBeneficiarySearch('');
     setIdentityMenuOpen(false);
     setAssetMenuOpen(false);
     setBeneficiaryMenuOpen(false);
+    setBeneficiarySuggestionsOpen(false);
     setExpandedBeneficiaryId(null);
+  }
+
+  function applyRecentRecipient(identity: BeneficiaryIdentity) {
+    const owner = findBeneficiaryByIdentity(beneficiaries, identity);
+    if (owner) {
+      applyBeneficiaryIdentity(owner.id, identity);
+      return;
+    }
+    setSelectedBeneficiaryId(null);
+    setSendIdentityType(identity.type);
+    setSendIdentityValue(displayIdentityValue(identity.type, identity.value));
+    setSendIdentityTouched(true);
+    setSendState('');
+    setSaveBeneficiary(false);
+    setBeneficiaryName('');
+    setBeneficiarySearch('');
+    setIdentityMenuOpen(false);
+    setAssetMenuOpen(false);
+    setBeneficiaryMenuOpen(false);
+    setBeneficiarySuggestionsOpen(false);
+    setExpandedBeneficiaryId(null);
+  }
+
+  function confirmRecipientPreview() {
+    if (!recipientPreviewKey) return;
+    setConfirmedRecipientKeys((current) => {
+      if (current.includes(recipientPreviewKey)) return current;
+      const next = [...current, recipientPreviewKey].slice(
+        -RECIPIENT_CONFIRMATIONS_LIMIT,
+      );
+      writeRecipientConfirmations(next);
+      return next;
+    });
+    setSendState('');
   }
 
   function removeBeneficiary(id: string) {
@@ -4399,8 +5997,51 @@ export function WalletApp() {
     setExpandedBeneficiaryId((current) => (current === id ? null : current));
   }
 
+  async function applyMaxSendAmount() {
+    if (applyMaxRef.current || !selectedSendBalance || sending) return;
+    applyMaxRef.current = true;
+    setApplyingMax(true);
+    try {
+    let feeBps = sendIdentityType === 'wallet' ? 0 : feePolicy?.transferFeeBps ?? null;
+    if (feeBps === null) {
+      if (!identityToken) return;
+      const activeFees = await ensureFeePolicy(identityToken);
+      if (!activeFees) {
+        showError(
+          'Fee quote unavailable',
+          'Could not load the protocol fee right now. Please try again.',
+        );
+        return;
+      }
+      feeBps = activeFees.transferFeeBps;
+    }
+    let grossStroops: bigint;
+    try {
+      grossStroops = spendableSendStroops(
+        selectedSendBalance,
+        nativeReserve,
+        sendIdentityType === 'wallet',
+      );
+    } catch {
+      return;
+    }
+    const maxNetStroops = maxNetForGrossAmount(grossStroops, feeBps);
+    if (maxNetStroops <= 0n) {
+      setSendAmountTouched(true);
+      return;
+    }
+    setSendAmount(formatUnits(maxNetStroops.toString(), 7));
+    setSendAmountTouched(true);
+    setSendState('');
+    } finally {
+      applyMaxRef.current = false;
+      setApplyingMax(false);
+    }
+  }
+
   function startSendHold() {
-    if (sending || sendHoldStartedAt.current !== null) return;
+    if (sending || sendingRef.current || sendHoldStartedAt.current !== null) return;
+    if (walletActivationBlocked()) return;
     setSendIdentityTouched(true);
     setSendAmountTouched(true);
     const trimmedIdentity = sendIdentityValue.trim();
@@ -4415,8 +6056,10 @@ export function WalletApp() {
       sendIdentityType === 'wallet',
       feePolicy?.transferFeeBps ?? 0,
       feePolicy !== null,
+      nativeReserve,
     );
     if (!address || identityError || amountError) return;
+    if (recipientPreviewBlocking) return;
     if (
       sendIdentityType === 'discord_oauth' &&
       recipientPreview?.resolution === 'ambiguous'
@@ -4463,10 +6106,17 @@ export function WalletApp() {
   }
 
   async function submitIdentityPayment() {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    try {
     setSendIdentityTouched(true);
     setSendAmountTouched(true);
     if (!identityToken || !address) {
       showError('Sign in required', 'Sign in and finish wallet setup first.');
+      return;
+    }
+    if (walletActivationBlocked()) {
+      setSendState('');
       return;
     }
     const trimmedIdentity = sendIdentityValue.trim();
@@ -4532,8 +6182,13 @@ export function WalletApp() {
       isWalletTransfer,
       feePolicy?.transferFeeBps ?? 0,
       feePolicy !== null,
+      nativeReserve,
     );
     if (amountError) {
+      setSendState('');
+      return;
+    }
+    if (!isWalletTransfer && recipientPreviewBlocking) {
       setSendState('');
       return;
     }
@@ -4541,7 +6196,11 @@ export function WalletApp() {
     let availableStroops: bigint;
     try {
       netStroops = parsePositiveAmount(sendAmount);
-      availableStroops = parsePositiveAmount(selectedSendBalance.amount);
+      availableStroops = spendableSendStroops(
+        selectedSendBalance,
+        nativeReserve,
+        isWalletTransfer,
+      );
     } catch (error) {
       showError('Invalid amount', error, 'Enter a valid amount.');
       return;
@@ -4564,18 +6223,26 @@ export function WalletApp() {
       : null;
     const finalizeSendExtras = () => {
       setLastSendIdentityType(sendIdentityType);
-      if (saveBeneficiary) {
-        setBeneficiaries((current) =>
-          saveBeneficiaryIdentity(
+      if (saveBeneficiary && !saveIdentityOwner) {
+        setBeneficiaries((current) => {
+          const identity = { type: sendIdentityType, value: identityValue };
+          const target = resolveBeneficiarySaveTarget(
             current,
+            identity,
             selectedBeneficiary?.name ?? beneficiaryName,
-            { type: sendIdentityType, value: identityValue },
             selectedBeneficiary?.id ?? null,
-          ),
-        );
+          );
+          return saveBeneficiaryIdentity(
+            current,
+            target.target?.name ?? beneficiaryName,
+            identity,
+            target.target?.id ?? null,
+          );
+        });
       }
       setSaveBeneficiary(false);
       setBeneficiaryName('');
+      setBeneficiarySearch('');
       setSelectedBeneficiaryId(null);
       setBeneficiaryMenuOpen(false);
       setExpandedBeneficiaryId(null);
@@ -4585,8 +6252,9 @@ export function WalletApp() {
     setAssetMenuOpen(false);
     setIdentityMenuOpen(false);
     setBeneficiaryMenuOpen(false);
+    setBeneficiarySuggestionsOpen(false);
     setBeneficiaryHelpOpen(false);
-    setSendState('Checking your Stellar wallet…');
+    setSendState('Checking your wallet…');
     try {
       if (sendIdentityType === 'discord_oauth') {
         setSendState('Resolving Discord handle…');
@@ -4622,7 +6290,7 @@ export function WalletApp() {
       const displayAmount = formatUnits(netStroops.toString(), 7);
       setSendState(
         activated
-          ? 'Wallet activated — preparing payment…'
+          ? 'Wallet activated. Preparing payment…'
           : 'Preparing payment…',
       );
       if (isWalletTransfer) {
@@ -4686,6 +6354,7 @@ export function WalletApp() {
           identityValue,
           txHash,
         });
+        setSending(false);
         setSendState('');
         setPrefillNotice('');
         setSendIdentityValue('');
@@ -4697,6 +6366,7 @@ export function WalletApp() {
         setRecipientPreview(null);
         setAssetMenuOpen(false);
         setIdentityMenuOpen(false);
+        setBeneficiarySuggestionsOpen(false);
         finalizeSendExtras();
         try {
           await refreshWallet(identityToken);
@@ -4716,7 +6386,9 @@ export function WalletApp() {
       );
       if (grossStroops > availableStroops) {
         throw new Error(
-          `Amount plus the ${formatFeeBps(activeFees.transferFeeBps)} fee exceeds your available ${selectedSendBalance.code} balance.`,
+          selectedSendBalance.isNative
+            ? `Amount plus the ${formatFeeBps(activeFees.transferFeeBps)} fee exceeds your spendable XLM balance. A small XLM reserve is kept for network fees.`
+            : `Amount plus the ${formatFeeBps(activeFees.transferFeeBps)} fee exceeds your available ${selectedSendBalance.code} balance.`,
         );
       }
       const feeStroops = grossStroops - netStroops;
@@ -4795,6 +6467,7 @@ export function WalletApp() {
         identityValue,
         txHash: result.txHash,
       });
+      setSending(false);
       setSendState('');
       setPrefillNotice('');
       setSendIdentityValue('');
@@ -4806,6 +6479,7 @@ export function WalletApp() {
       setRecipientPreview(null);
       setAssetMenuOpen(false);
       setIdentityMenuOpen(false);
+      setBeneficiarySuggestionsOpen(false);
       finalizeSendExtras();
       try {
         await refreshWallet(identityToken);
@@ -4819,29 +6493,72 @@ export function WalletApp() {
     } finally {
       setSending(false);
     }
+    } finally {
+      sendingRef.current = false;
+    }
   }
+
+  const paymentLinkPending = Boolean(pendingLaunchLink?.payment);
+
+  useEffect(() => {
+    if (!ready || authenticated) return;
+    if (!pendingLaunchLink?.payment) return;
+    if (autoAuthPaymentLinkAttempted.current) return;
+    autoAuthPaymentLinkAttempted.current = true;
+    continueWithPrivyLogin();
+    // Auto-trigger only once per pending payment link; manual retry stays available.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, authenticated, pendingLaunchLink]);
+
+  const paymentLinkAutoStarting = Boolean(
+    ready && !authenticated && paymentLinkPending && privyModalOpen,
+  );
 
   if (!ready) {
     return (
       <StatusScreen
-        message="Opening HandlePay"
+        message="Opening Fliud"
         detail="Preparing your secure wallet session."
       />
     );
   }
 
-  if (!authenticated) {
+  if (paymentLinkAutoStarting) {
+    return (
+      <StatusScreen
+        message="Continuing your payment"
+        detail="Complete secure sign-in to review and send your payment."
+      />
+    );
+  }
+
+  if (idleLocked) {
+    if (authenticated) {
+      return (
+        <StatusScreen
+          message="Locking wallet"
+          detail="Signing you out securely."
+        />
+      );
+    }
+    const lockNotice = paymentLinkPending
+      ? `Your session expired after ${formatIdleLockDuration(idleLockMinutes)} of inactivity. Sign in again to continue your payment.`
+      : `For your security, you were signed out after ${formatIdleLockDuration(idleLockMinutes)} of inactivity. Sign in again to continue.`;
     return (
       <LoginScreen
-        login={() => {
-          setIdleLocked(false);
-          login();
-        }}
-        notice={
-          idleLocked
-            ? 'For your security, you were signed out after 10 minutes of inactivity. Sign in again to continue.'
-            : undefined
-        }
+        login={continueWithPrivyLogin}
+        notice={lockNotice}
+        busy={loginStarting}
+      />
+    );
+  }
+
+  if (!authenticated || signingOut) {
+    return (
+      <LoginScreen
+        login={continueWithPrivyLogin}
+        notice={paymentLinkPending ? 'Sign in to continue your payment.' : undefined}
+        busy={loginStarting}
       />
     );
   }
@@ -4862,8 +6579,12 @@ export function WalletApp() {
             >
               {creatingWallet ? 'Trying again…' : 'Try again'}
             </button>
-            <button className="btn btn-ghost btn-block" onClick={handleSignOut}>
-              Sign out
+            <button
+              className="btn btn-ghost btn-block"
+              onClick={handleSignOut}
+              disabled={signingOut}
+            >
+              {signingOut ? 'Signing out…' : 'Sign out'}
             </button>
           </div>
         </main>
@@ -4871,7 +6592,7 @@ export function WalletApp() {
     }
     return (
       <StatusScreen
-        message={profileLoaded ? 'Creating your Stellar wallet…' : 'Loading your wallet…'}
+        message={profileLoaded ? 'Creating your wallet…' : 'Loading your wallet…'}
         detail={
           profileLoaded
             ? 'Your wallet is generated automatically and secured by Privy.'
@@ -4890,21 +6611,39 @@ export function WalletApp() {
       : 'Wallet';
   const profileInitial =
     profileIdentity.initials || initialsFromName(rawName) || 'H';
-  const unclaimedInbox = inbox.filter((deposit) => !deposit.consumed);
-  const pendingInboxCount = unclaimedInbox.length;
-  const inboxFiltered = inboxFilter === 'unclaimed' ? unclaimedInbox : inbox;
-  const inboxPageCount = Math.max(1, Math.ceil(inboxFiltered.length / INBOX_PAGE_SIZE));
-  const inboxCurrentPage = Math.min(inboxPage, inboxPageCount);
-  const inboxPageStart = (inboxCurrentPage - 1) * INBOX_PAGE_SIZE;
-  const visibleInbox = inboxFiltered.slice(
-    inboxPageStart,
-    inboxPageStart + INBOX_PAGE_SIZE,
-  );
-  const inboxRangeStart = inboxFiltered.length ? inboxPageStart + 1 : 0;
-  const inboxRangeEnd = inboxPageStart + visibleInbox.length;
-  const claimableDeposits = inbox.filter(
-    (deposit) => !deposit.consumed && deposit.claimable,
-  );
+  const pendingInboxCount = inboxCounts.unclaimed;
+  const expiredInboxCount = inboxCounts.windowEnded;
+  const inboxPageCount = Math.max(1, inboxPagination.pageCount);
+  const inboxCurrentPage = inboxPagination.page;
+  const inboxRangeStart =
+    inbox.length > 0
+      ? (inboxCurrentPage - 1) * inboxPagination.pageSize + 1
+      : 0;
+  const inboxRangeEnd = inboxRangeStart + inbox.length - 1;
+  const claimAllGroups = feePolicy
+    ? groupClaimFees(claimAllTargets, feePolicy.bulkClaimFeeBps)
+    : [];
+  const mainnetNeedsFunding =
+    config.stellarNetwork === 'public' &&
+    ready &&
+    authenticated &&
+    profileLoaded &&
+    !profileLoading &&
+    Boolean(address) &&
+    !accountExists &&
+    !walletError &&
+    !creatingWallet;
+  const activeActionLabels: string[] = [];
+  if (claimAllPreparing) activeActionLabels.push('Preparing Claim all');
+  if (claimingId === 'all') activeActionLabels.push('Claiming all payments');
+  else if (claimingId !== null) activeActionLabels.push('Claiming payment');
+  if (refundingId !== null) activeActionLabels.push('Refunding payment');
+  if (sending) activeActionLabels.push('Sending payment');
+  if (unlinkingKey !== null) activeActionLabels.push('Unlinking account');
+  const activeActionDetail =
+    activeActionLabels.length === 1 && sending && sendState
+      ? sendState
+      : activeActionLabels.join(' · ');
   const refundableActivity = activity.filter((item) =>
     activityIsRefundable(item, address),
   );
@@ -4921,9 +6660,6 @@ export function WalletApp() {
         : 'Refundable',
     ],
   ];
-  const claimAllGroups = feePolicy
-    ? groupClaimFees(claimableDeposits, feePolicy.bulkClaimFeeBps)
-    : [];
   const activityTokens = Array.from(
     new Map(activity.map((item) => [item.token_address, assetSymbol(item)])).entries(),
   ).map(([address, symbol]) => ({ address, symbol }));
@@ -5098,19 +6834,30 @@ export function WalletApp() {
   const hasStatementRows = portfolioFiltered.some((item) => item.kind !== 'claim');
 
   function exportStatementCsv() {
-    const data = buildStatementData();
-    const stamp = data.generatedAt.toISOString().slice(0, 10);
-    downloadStatementCsv(data, `handlepay-statement-${stamp}.csv`);
-    setStatementMenuOpen(false);
+    if (exportStatementRef.current) return;
+    exportStatementRef.current = true;
+    setStatementExporting('csv');
+    try {
+      const data = buildStatementData();
+      const stamp = data.generatedAt.toISOString().slice(0, 10);
+      downloadStatementCsv(data, `fliud-statement-${stamp}.csv`);
+      setStatementMenuOpen(false);
+    } finally {
+      exportStatementRef.current = false;
+      setStatementExporting(null);
+    }
   }
 
   async function exportStatementPdf() {
-    const data = buildStatementData();
-    const stamp = data.generatedAt.toISOString().slice(0, 10);
+    if (exportStatementRef.current) return;
+    exportStatementRef.current = true;
+    setStatementExporting('pdf');
     try {
+      const data = buildStatementData();
+      const stamp = data.generatedAt.toISOString().slice(0, 10);
       await downloadStatementPdf(
         data,
-        `handlepay-statement-${stamp}.pdf`,
+        `fliud-statement-${stamp}.pdf`,
         statementPassword.trim() || undefined,
       );
       setStatementPassword('');
@@ -5121,6 +6868,9 @@ export function WalletApp() {
         error,
         'Could not create the PDF statement. Please try again.',
       );
+    } finally {
+      exportStatementRef.current = false;
+      setStatementExporting(null);
     }
   }
   const totalDisplay = hideBalances
@@ -5128,8 +6878,15 @@ export function WalletApp() {
     : !balances.length
       ? '$0.00'
       : hasUnpricedBalances && totalUsd === 0
-        ? '—'
+        ? 'N/A'
         : `${hasUnpricedBalances ? '~' : ''}${formatUsd(totalUsd)}`;
+  const balanceDisplay = profileLoading && !balances.length ? '...' : totalDisplay;
+  const balanceSizeClass =
+    balanceDisplay.length > 18
+      ? ' is-xlong'
+      : balanceDisplay.length > 15
+        ? ' is-long'
+        : '';
   const sendAmountNumber = Number(sendAmount);
   const selectedSendPrice = selectedSendBalance?.priceUsd ?? null;
   const sendUsdValue =
@@ -5140,6 +6897,96 @@ export function WalletApp() {
   const selectedBeneficiary = selectedBeneficiaryId
     ? beneficiaries.find((item) => item.id === selectedBeneficiaryId) ?? null
     : null;
+  const beneficiarySearchActive = beneficiarySearch.trim() !== '';
+  const visibleBeneficiaries = beneficiarySearchActive
+    ? beneficiaries.filter((item) => beneficiaryMatchesSearch(item, beneficiarySearch))
+    : beneficiaries;
+  let beneficiarySaveIdentity: BeneficiaryIdentity | null = null;
+  const trimmedSendIdentityValue = sendIdentityValue.trim();
+  const recentRecipients = recentRecipientsFromActivity(
+    activity,
+    sentCredentials,
+    linkedIdentityHashes,
+  );
+  const recipientSuggestions =
+    beneficiarySuggestionsOpen && trimmedSendIdentityValue && !sending
+      ? buildRecipientSuggestions(
+          beneficiaries,
+          recentRecipients,
+          trimmedSendIdentityValue,
+        )
+      : [];
+  if (
+    trimmedSendIdentityValue &&
+    !validateIdentityValue(sendIdentityType, trimmedSendIdentityValue) &&
+    !(sendIdentityType === 'wallet' && trimmedSendIdentityValue === address)
+  ) {
+    let value =
+      sendIdentityType === 'wallet'
+        ? trimmedSendIdentityValue
+        : normalizeIdentityValue(sendIdentityType, trimmedSendIdentityValue);
+    if (sendIdentityType === 'discord_oauth') {
+      const resolved = recipientPreview?.resolvedIdentity?.trim() ?? '';
+      const inputLower = trimmedSendIdentityValue.toLowerCase();
+      const resolvedLower = resolved.toLowerCase();
+      const matchesPreview =
+        resolvedLower !== '' &&
+        (inputLower.includes('#')
+          ? resolvedLower === inputLower
+          : resolvedLower === inputLower || resolvedLower.startsWith(`${inputLower}#`));
+      value = matchesPreview
+        ? resolved
+        : normalizeIdentityValue('discord_oauth', trimmedSendIdentityValue);
+    }
+    beneficiarySaveIdentity = { type: sendIdentityType, value };
+  }
+  const beneficiarySaveTarget = resolveBeneficiarySaveTarget(
+    beneficiaries,
+    beneficiarySaveIdentity,
+    beneficiaryName,
+    selectedBeneficiaryId,
+  );
+  const saveTarget = beneficiarySaveTarget.target;
+  const saveIdentityOwner = beneficiarySaveTarget.identityOwner;
+  const saveTargetAlreadyHasIdentity = Boolean(
+    saveTarget &&
+      beneficiarySaveIdentity &&
+      beneficiaryContainsIdentity(saveTarget, beneficiarySaveIdentity),
+  );
+  const saveTargetTone: StatusTone | null = saveTargetAlreadyHasIdentity
+    ? 'success'
+    : beneficiarySaveTarget.reason === 'name'
+      ? 'success'
+      : null;
+  const recipientPreviewKey =
+    !isDirectWalletSend && recipientPreview
+      ? recipientConfirmationKey(
+          sendIdentityType,
+          sendIdentityType === 'discord_oauth' &&
+            recipientPreview.resolvedIdentity
+            ? recipientPreview.resolvedIdentity
+            : trimmedSendIdentityValue,
+        )
+      : null;
+  const recipientPreviewIsConfirmed = Boolean(
+    recipientPreviewKey &&
+      (confirmedRecipientKeys.includes(recipientPreviewKey) || saveIdentityOwner),
+  );
+  const recipientPreviewNeedsConfirmation = Boolean(
+    recipientPreview &&
+      recipientPreview.status === 'warning' &&
+      recipientPreview.resolution !== 'ambiguous' &&
+      recipientPreviewKey,
+  );
+  const recipientPreviewAwaitingConfirmation =
+    recipientPreviewNeedsConfirmation && !recipientPreviewIsConfirmed;
+  const recipientIdentityValid =
+    trimmedSendIdentityValue !== '' &&
+    validateIdentityValue(sendIdentityType, trimmedSendIdentityValue) === null;
+  const recipientPreviewBlocking =
+    !isDirectWalletSend &&
+    recipientIdentityValid &&
+    (recipientPreviewLoading || recipientPreviewAwaitingConfirmation);
   let sendNetStroops = 0n;
   try {
     if (sendAmount.trim()) sendNetStroops = parsePositiveAmount(sendAmount);
@@ -5157,21 +7004,52 @@ export function WalletApp() {
     sendGrossStroops > sendNetStroops
       ? sendGrossStroops - sendNetStroops
       : 0n;
+  let selectedSendSpendableStroops = 0n;
+  try {
+    if (selectedSendBalance) {
+      selectedSendSpendableStroops = spendableSendStroops(
+        selectedSendBalance,
+        nativeReserve,
+        isDirectWalletSend,
+      );
+    }
+  } catch {
+    selectedSendSpendableStroops = 0n;
+  }
+  const maxSendableNetStroops = maxNetForGrossAmount(
+    selectedSendSpendableStroops,
+    sendFeeBps,
+  );
+  const maxSendDisabled = sending || applyingMax || !selectedSendBalance || maxSendableNetStroops <= 0n;
   const identityValidationError = sendIdentityTouched
     ? (validateIdentityValue(sendIdentityType, sendIdentityValue) ??
       (sendIdentityType === 'wallet' && sendIdentityValue.trim() === address
         ? 'Choose a different recipient wallet address.'
         : null))
     : null;
-  const sendAmountValidationError = sendAmountTouched
-    ? sendAmountError(
-        sendAmount,
-        selectedSendBalance,
-        isDirectWalletSend,
-        feePolicy?.transferFeeBps ?? 0,
-        feePolicy !== null,
-      )
-    : null;
+  const sendAmountCheck = sendAmountError(
+    sendAmount,
+    selectedSendBalance,
+    isDirectWalletSend,
+    feePolicy?.transferFeeBps ?? 0,
+    feePolicy !== null,
+    nativeReserve,
+  );
+  const sendAmountValidationError = sendAmountTouched ? sendAmountCheck : null;
+  let sendAmountUsesAlmostAllBalance = false;
+  if (
+    selectedSendBalance &&
+    sendNetStroops > 0n &&
+    !sendAmountCheck &&
+    (isDirectWalletSend || feePolicy !== null)
+  ) {
+    if (sendGrossStroops <= selectedSendSpendableStroops) {
+      const remainingStroops =
+        selectedSendSpendableStroops - sendGrossStroops;
+      sendAmountUsesAlmostAllBalance =
+        remainingStroops * 20n <= selectedSendSpendableStroops;
+    }
+  }
   const portfolioGrouped = groupActivitiesByDay(portfolioPageItems);
   const sendRefundWindowSeconds = refundWindowSecondsFor(
     sendExpiryPreset,
@@ -5183,14 +7061,142 @@ export function WalletApp() {
       : null;
   const sendExpiryError =
     sendExpiryTouched && !isDirectWalletSend && sendRefundWindowSeconds === null
-      ? 'Choose a claim window between 1 minute and 30 days.'
+      ? 'Choose a claim window between 1 day and 30 days.'
       : null;
-  const linkActions: Array<{ type: string; action: () => void; label: string }> = [
+  function runLinkAction(
+    type: string,
+    label: string,
+    action: () => void | Promise<unknown>,
+  ) {
+    if (linkLockRef.current) return;
+    linkCleanupRef.current?.();
+    linkLockRef.current = true;
+    linkOpenedModalRef.current = false;
+    setLinkingType(type);
+    const startedHref = window.location.href;
+    const navigationTarget = (window as Window & { navigation?: EventTarget }).navigation;
+    let settled = false;
+
+    function cleanup() {
+      if (linkCheckTimer.current !== null) {
+        window.clearTimeout(linkCheckTimer.current);
+        linkCheckTimer.current = null;
+      }
+      window.removeEventListener('pagehide', handleLeave);
+      window.removeEventListener('beforeunload', handleLeave);
+      window.removeEventListener('blur', handleLeave);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pageshow', handlePersistedReturn);
+      navigationTarget?.removeEventListener('navigate', handleLeave);
+    }
+
+    function cancel() {
+      settled = true;
+      cleanup();
+      if (linkCleanupRef.current === cancel) linkCleanupRef.current = null;
+    }
+
+    function release() {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (linkCleanupRef.current === cancel) linkCleanupRef.current = null;
+      linkLockRef.current = false;
+      setLinkingType(null);
+    }
+
+    function fail(error: unknown) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (linkCleanupRef.current === cancel) linkCleanupRef.current = null;
+      linkLockRef.current = false;
+      setLinkingType(null);
+      showError(
+        `Could not link ${label}`,
+        error,
+        `${label} is not available right now. Enable ${label} in the Privy dashboard, then try again.`,
+      );
+    }
+
+    function handleLeave() {
+      release();
+    }
+
+    function handleVisibilityChange() {
+      if (document.visibilityState === 'hidden') release();
+    }
+
+    function handlePersistedReturn(event: PageTransitionEvent) {
+      if (event.persisted) release();
+    }
+
+    window.addEventListener('pagehide', handleLeave);
+    window.addEventListener('beforeunload', handleLeave);
+    window.addEventListener('blur', handleLeave);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pageshow', handlePersistedReturn);
+    navigationTarget?.addEventListener('navigate', handleLeave);
+    linkCleanupRef.current = cancel;
+
+    let result: void | Promise<unknown>;
+    try {
+      result = action();
+    } catch (error) {
+      fail(error);
+      return;
+    }
+
+    Promise.resolve(result)
+      .then(() => {
+        if (settled) return;
+        if (linkCheckTimer.current !== null) {
+          window.clearTimeout(linkCheckTimer.current);
+        }
+        linkCheckTimer.current = window.setTimeout(() => {
+          linkCheckTimer.current = null;
+          if (settled) return;
+          if (
+            window.location.href !== startedHref ||
+            document.visibilityState !== 'visible' ||
+            privyModalOpenRef.current ||
+            linkOpenedModalRef.current
+          ) {
+            release();
+            return;
+          }
+          fail(
+            `${label} sign-in is not configured in the Privy dashboard yet, or the sign-in window was blocked. Enable ${label}, then try again.`,
+          );
+        }, 2000);
+      })
+      .catch(fail);
+  }
+  function linkTelegramAccount() {
+    return (async () => {
+      try {
+        await linkTelegram();
+      } catch {
+        await linkOAuth({ provider: 'telegram' });
+      }
+    })();
+  }
+  const linkActions: Array<{
+    type: string;
+    action: () => void | Promise<unknown>;
+    label: string;
+  }> = [
     { type: 'email', action: linkEmail, label: 'Email' },
+    { type: 'phone', action: linkPhone, label: 'Phone' },
     { type: 'google_oauth', action: linkGoogle, label: 'Google' },
     { type: 'twitter_oauth', action: linkTwitter, label: 'X / Twitter' },
     { type: 'discord_oauth', action: linkDiscord, label: 'Discord' },
     { type: 'github_oauth', action: linkGithub, label: 'GitHub' },
+    { type: 'linkedin_oauth', action: linkLinkedIn, label: 'LinkedIn' },
+    { type: 'apple_oauth', action: linkApple, label: 'Apple' },
+    { type: 'telegram', action: linkTelegramAccount, label: 'Telegram' },
+    { type: 'tiktok_oauth', action: linkTiktok, label: 'TikTok' },
+    { type: 'instagram_oauth', action: linkInstagram, label: 'Instagram' },
     { type: 'farcaster', action: linkFarcaster, label: 'Farcaster' },
   ].filter(({ type }) => !currentAccountTypes.has(type));
   const actionIsRefund = actionSuccess?.mode === 'refund';
@@ -5203,11 +7209,10 @@ export function WalletApp() {
           onClick={() => setSection('home')}
           aria-label="Go to home"
         >
-          <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
-          <span className="brand-name">handlepay<span>.</span></span>
+          <span className="brand-mark"><img src="/fliud-logo.png?v=2" alt="" width={34} height={34} /></span>
+          <span className="brand-name">fliud<span>.</span></span>
         </button>
         <nav className="side-nav" aria-label="Wallet navigation">
-          <span className="nav-label">Wallet</span>
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
@@ -5215,11 +7220,15 @@ export function WalletApp() {
               onClick={() => setSection(item.id)}
               aria-current={section === item.id ? 'page' : undefined}
             >
-              <Icon name={item.icon} size={19} />
+              <span className="nav-icon">
+                <NavIcon name={item.icon} size={21} />
+                {item.id === 'inbox' && pendingInboxCount > 0 ? (
+                  <span className="nav-badge">
+                    {pendingInboxCount > 9 ? '9+' : pendingInboxCount}
+                  </span>
+                ) : null}
+              </span>
               <span>{item.label}</span>
-              {item.id === 'inbox' && pendingInboxCount > 0 ? (
-                <span className="nav-badge">{pendingInboxCount}</span>
-              ) : null}
             </button>
           ))}
         </nav>
@@ -5249,8 +7258,8 @@ export function WalletApp() {
             onClick={() => setSection('home')}
             aria-label="Go to home"
           >
-            <span className="brand-mark"><img src="/handlepay-logo.png?v=2" alt="" width={34} height={34} /></span>
-            <span className="brand-name">handlepay<span>.</span></span>
+            <span className="brand-mark"><img src="/fliud-logo.png?v=2" alt="" width={34} height={34} /></span>
+            <span className="brand-name">fliud<span>.</span></span>
           </button>
           <div className="mobile-top-right">
             <button
@@ -5271,28 +7280,37 @@ export function WalletApp() {
             </div>
           ) : null}
 
+          {mainnetNeedsFunding && !fundingNoticeAddress ? (
+            <div className="banner funding-banner" role="status">
+              <span>
+                Your wallet isn&apos;t activated yet. Add XLM to activate it before
+                sending or claiming.
+              </span>
+              <button
+                type="button"
+                className="funding-banner-action"
+                onClick={openFundingNotice}
+              >
+                Fund wallet
+              </button>
+            </div>
+          ) : null}
+
           {section === 'home' ? (
             <section className="view">
               <div className="balance-card">
-                <span className="balance-card-glow" aria-hidden="true" />
                 <div className="balance-card-head">
-                  <span className="balance-caption">Total balance</span>
-                  <div className="balance-head-actions">
-                    <button
-                      type="button"
-                      className="balance-visibility-button"
-                      onClick={toggleHideBalances}
-                      aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
-                      aria-pressed={hideBalances}
-                      title={hideBalances ? 'Show balances' : 'Hide balances'}
-                    >
-                      <Icon name={hideBalances ? 'eye' : 'eyeOff'} size={16} />
-                    </button>
-                  </div>
+                  <span className="balance-caption">Balance</span>
                 </div>
-                <div className="balance-total">
-                  {profileLoading && !balances.length ? '—' : totalDisplay}
-                </div>
+                <button
+                  type="button"
+                  className={`balance-total${balanceSizeClass}`}
+                  onClick={toggleHideBalances}
+                  aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
+                  title={hideBalances ? 'Show balances' : 'Hide balances'}
+                >
+                  {balanceDisplay}
+                </button>
                 <div className="balance-footer">
                   <AddressCopyMenu
                     address={address}
@@ -5301,11 +7319,6 @@ export function WalletApp() {
                     onCopy={copyText}
                     variant="balance"
                   />
-                  <span className="balance-network-note">
-                    {hasUnpricedBalances
-                      ? 'Some assets unpriced'
-                      : `${balances.length} ${balances.length === 1 ? 'asset' : 'assets'}`}
-                  </span>
                 </div>
               </div>
 
@@ -5333,40 +7346,71 @@ export function WalletApp() {
                 </button>
               </div>
 
-              {refundableActivity.length ? (
-                <div className="refund-callout" role="status">
-                  <div className="refund-callout-copy">
-                    <strong>
-                      {refundableActivity.length}{' '}
-                      {refundableActivity.length === 1
-                        ? 'payment is refundable'
-                        : 'payments are refundable'}
-                    </strong>
-                    <small>
-                      Unclaimed payments past their refund window can be returned to
-                      your wallet, minus the protocol fee.
-                    </small>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      setPortfolioDirection('refundable');
-                      setPortfolioPage(1);
-                      setExpandedActivityId(null);
-                      setSection('portfolio');
-                    }}
-                  >
-                    Review refunds
-                  </button>
+              {expiredInboxCount || refundableActivity.length ? (
+                <div className="home-callouts">
+                  {expiredInboxCount ? (
+                    <div className="refund-callout" role="status">
+                      <div className="refund-callout-copy">
+                        <strong>
+                          {expiredInboxCount}{' '}
+                          {expiredInboxCount === 1
+                            ? 'payment is past its refund window'
+                            : 'payments are past their refund window'}
+                        </strong>
+                        <small>
+                          You can still claim{' '}
+                          {expiredInboxCount === 1 ? 'it' : 'them'}, but the
+                          sender can now refund unclaimed funds. Claim soon in your
+                          Inbox.
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setInboxFilter('window-ended');
+                          setInboxPage(1);
+                          setSection('inbox');
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                      >
+                        Claim in Inbox
+                      </button>
+                    </div>
+                  ) : null}
+                  {refundableActivity.length ? (
+                    <div className="refund-callout" role="status">
+                      <div className="refund-callout-copy">
+                        <strong>
+                          {refundableActivity.length}{' '}
+                          {refundableActivity.length === 1
+                            ? 'payment is refundable'
+                            : 'payments are refundable'}
+                        </strong>
+                        <small>
+                          Unclaimed payments past their refund window can be returned to
+                          your wallet, minus the protocol fee.
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setPortfolioDirection('refundable');
+                          setPortfolioPage(1);
+                          setExpandedActivityId(null);
+                          setSection('portfolio');
+                        }}
+                      >
+                        Review refunds
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
               <div className="section-head">
                 <h2>Assets</h2>
-                <span className="section-count">
-                  {balances.length ? `${balances.length} held` : ''}
-                </span>
               </div>
               <div className="list-card">
                 {profileLoading && !balances.length ? (
@@ -5393,7 +7437,7 @@ export function WalletApp() {
                             ? HIDDEN_AMOUNT
                             : balance.valueUsd !== null
                               ? formatUsd(balance.valueUsd)
-                              : '—'}
+                              : 'N/A'}
                         </small>
                       </div>
                     </div>
@@ -5404,8 +7448,8 @@ export function WalletApp() {
                     <strong>No assets yet</strong>
                     <p>
                       {accountExists
-                        ? 'Receive XLM or a Stellar token to see it here.'
-                        : 'Your Stellar account activates when you receive XLM.'}
+                        ? 'Receive XLM or another token to see it here.'
+                        : 'Your account activates when you receive XLM.'}
                     </p>
                     <div className="empty-actions">
                       <button
@@ -5420,9 +7464,9 @@ export function WalletApp() {
               </div>
 
               <div className="section-head">
-                <h2>Recent activity</h2>
+                <h2>Recent transactions</h2>
                 <button className="section-link" onClick={() => setSection('portfolio')}>
-                  View portfolio
+                  View transactions
                 </button>
               </div>
               <div className="list-card">
@@ -5454,7 +7498,11 @@ export function WalletApp() {
                             <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
                           </span>
                           <span className="activity-info">
-                            <strong className="token-amount">
+                            <strong
+                              className={`token-amount ${
+                                activityAmountSign(item) === '+' ? 'is-credit' : 'is-debit'
+                              }`}
+                            >
                               <TokenLogo symbol={assetSymbol(item)} size={15} />
                               <span>
                                 {activityAmountSign(item)}
@@ -5475,9 +7523,7 @@ export function WalletApp() {
                             </small>
                           </span>
                           <span
-                            className={`status-pill ${
-                              (item.direction === 'received' && !item.consumed) || activityIsRefundable(item, address) ? 'status-open' : ''
-                            }`}
+                            className={`status-pill ${activityStatusTone(item, address)}`}
                           >
                             {activityStatus(item, address)}
                           </span>
@@ -5492,6 +7538,7 @@ export function WalletApp() {
                             hideAmounts={hideBalances}
                             walletAddress={address}
                             refundingId={refundingId}
+                            activationRequired={mainnetNeedsFunding}
                             onRefund={refundDeposit}
                           />
                         ) : null}
@@ -5500,7 +7547,7 @@ export function WalletApp() {
                   })
                 ) : (
                   <div className="empty-state compact">
-                    <strong>No activity yet</strong>
+                    <strong>No transactions yet</strong>
                     <p>Payments you send or receive will show up here.</p>
                   </div>
                 )}
@@ -5512,14 +7559,13 @@ export function WalletApp() {
             <section className="view">
               <div className="view-head">
                 <div>
-                  <p className="overline">ACTIVITY &amp; STATEMENTS</p>
-                  <h1>Portfolio</h1>
+                  <p className="overline">PAYMENT HISTORY &amp; STATEMENTS</p>
+                  <h1>Transactions</h1>
                   <p className="view-subtitle">
                     Review payments you sent and received, filter by date or asset, and
                     download a statement.
                   </p>
                 </div>
-                <span className="count-pill">{portfolioFiltered.length}</span>
               </div>
 
               <div className="portfolio-toolbar">
@@ -5630,19 +7676,19 @@ export function WalletApp() {
                           type="button"
                           className="btn btn-secondary btn-sm"
                           onClick={exportStatementCsv}
-                          disabled={!hasStatementRows}
+                          disabled={!hasStatementRows || statementExporting !== null}
                         >
                           <Icon name="download" size={14} />
-                          CSV
+                          {statementExporting === 'csv' ? 'Preparing…' : 'CSV'}
                         </button>
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
                           onClick={() => void exportStatementPdf()}
-                          disabled={!hasStatementRows}
+                          disabled={!hasStatementRows || statementExporting !== null}
                         >
                           <Icon name="download" size={14} />
-                          PDF
+                          {statementExporting === 'pdf' ? 'Preparing…' : 'PDF'}
                         </button>
                       </div>
                       <label className="statement-password-field" htmlFor="statement-password">
@@ -5669,7 +7715,7 @@ export function WalletApp() {
               {!activitySynced ? (
                 <div className="banner subtle">
                   <span>
-                    Activity sync is being connected. Payments will appear here once the
+                    Transaction sync is being connected. Payments will appear here once the
                     indexer is ready.
                   </span>
                 </div>
@@ -5689,8 +7735,7 @@ export function WalletApp() {
                           ) : null}
                         </div>
                         <span className="count-pill">
-                          {group.items.length}{' '}
-                          {group.items.length === 1 ? 'activity' : 'activities'}
+                          {activityCountLabel(group.items.length)}
                         </span>
                       </div>
                       <div className="list-card portfolio-list">
@@ -5721,7 +7766,11 @@ export function WalletApp() {
                                   <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
                                 </span>
                                 <span className="activity-info">
-                                  <strong className="token-amount">
+                                  <strong
+                                    className={`token-amount ${
+                                      activityAmountSign(item) === '+' ? 'is-credit' : 'is-debit'
+                                    }`}
+                                  >
                                     <TokenLogo symbol={assetSymbol(item)} size={15} />
                                     <span>
                                       {activityAmountSign(item)}
@@ -5748,9 +7797,7 @@ export function WalletApp() {
                                     {formatActivityTime(item.funded_at)}
                                   </span>
                                   <span
-                                    className={`status-pill ${
-                                      (item.direction === 'received' && !item.consumed) || activityIsRefundable(item, address) ? 'status-open' : ''
-                                    }`}
+                                    className={`status-pill ${activityStatusTone(item, address)}`}
                                   >
                                     {activityStatus(item, address)}
                                   </span>
@@ -5766,6 +7813,7 @@ export function WalletApp() {
                                   hideAmounts={hideBalances}
                                   walletAddress={address}
                                   refundingId={refundingId}
+                                  activationRequired={mainnetNeedsFunding}
                                   onRefund={refundDeposit}
                                 />
                               ) : null}
@@ -5779,7 +7827,7 @@ export function WalletApp() {
                   {portfolioPageCount > 1 ? (
                     <div className="portfolio-pagination">
                       <span className="portfolio-pagination-summary">
-                        Showing {portfolioRangeStart}–{portfolioRangeEnd} of{' '}
+                        Showing {portfolioRangeStart} to {portfolioRangeEnd} of{' '}
                         {portfolioFiltered.length}
                       </span>
                       <div className="portfolio-pagination-controls">
@@ -5814,8 +7862,8 @@ export function WalletApp() {
                 </>
               ) : (
                 <div className="empty-card">
-                  <span className="empty-icon big"><Icon name="portfolio" size={24} /></span>
-                  <h2>{activity.length ? 'No matching activity' : 'No activity yet'}</h2>
+                  <span className="empty-icon big"><Icon name="transactions" size={24} /></span>
+                  <h2>{activity.length ? 'No matching transactions' : 'No transactions yet'}</h2>
                   <p>
                     {activity.length
                       ? 'Try widening the date range or choosing a different asset or direction.'
@@ -5856,7 +7904,7 @@ export function WalletApp() {
                 </div>
               </div>
 
-              {!inboxSynced ? (
+              {!inboxSynced && !inboxLoading ? (
                 <div className="banner subtle">
                   <span>
                     Inbox sync is being connected. Payments to your linked identities will
@@ -5865,7 +7913,26 @@ export function WalletApp() {
                 </div>
               ) : null}
 
-              {inbox.length ? (
+              {inboxError ? (
+                <div className="empty-card" role="alert">
+                  <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
+                  <h2>Couldn't load payments</h2>
+                  <p>{inboxError}</p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      if (identityToken) {
+                        void loadInboxPage(identityToken, inboxFilter, inboxPage, {
+                          force: true,
+                        });
+                      }
+                    }}
+                  >
+                    Try again
+                  </button>
+                </div>
+              ) : inboxCounts.all > 0 || inbox.length > 0 ? (
                 <>
                   <div className="inbox-toolbar">
                     <div className="segmented" role="group" aria-label="Inbox filter">
@@ -5879,7 +7946,21 @@ export function WalletApp() {
                         aria-pressed={inboxFilter === 'unclaimed'}
                       >
                         Unclaimed
-                        <span className="inbox-tab-count">{unclaimedInbox.length}</span>
+                        <span className="inbox-tab-count">{inboxCounts.unclaimed}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={inboxFilter === 'window-ended' ? 'active' : ''}
+                        onClick={() => {
+                          setInboxFilter('window-ended');
+                          setInboxPage(1);
+                        }}
+                        aria-pressed={inboxFilter === 'window-ended'}
+                      >
+                        Window ended
+                        <span className="inbox-tab-count">
+                          {inboxCounts.windowEnded}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -5891,25 +7972,48 @@ export function WalletApp() {
                         aria-pressed={inboxFilter === 'all'}
                       >
                         All
-                        <span className="inbox-tab-count">{inbox.length}</span>
+                        <span className="inbox-tab-count">{inboxCounts.all}</span>
                       </button>
                     </div>
-                    {claimableDeposits.length > 1 ? (
+                    {inboxCounts.unclaimed > 1 ? (
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
+                        className="btn btn-primary btn-sm inbox-claim-all"
                         onClick={() => void openClaimAll()}
-                        disabled={claimingId !== null || !address}
+                        disabled={
+                          claimingId !== null ||
+                          !address ||
+                          claimAllPreparing ||
+                          mainnetNeedsFunding
+                        }
+                        title={
+                          mainnetNeedsFunding
+                            ? 'Activate your wallet with a small XLM balance first.'
+                            : undefined
+                        }
                       >
-                        {claimingId === 'all'
-                          ? 'Claiming all…'
-                          : `Claim all (${claimableDeposits.length})`}
+                        {claimingId === 'all' ? (
+                          'Claiming all…'
+                        ) : claimAllPreparing ? (
+                          'Preparing…'
+                        ) : (
+                          <>
+                            <Icon name="wallet" size={14} />
+                            Claim all ({inboxCounts.unclaimed})
+                          </>
+                        )}
                       </button>
                     ) : null}
                   </div>
-                  {visibleInbox.length ? (
+                  {inboxLoading ? (
+                    <div className="empty-card" role="status">
+                      <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
+                      <h2>Loading payments…</h2>
+                      <p>Fetching this page from your inbox.</p>
+                    </div>
+                  ) : inbox.length ? (
                     <div className="deposit-list">
-                      {visibleInbox.map((deposit) => {
+                      {inbox.map((deposit) => {
                     const symbol = assetSymbol(deposit);
                     const settled = settledLabel(deposit);
                     const linkedCredential = deposit.identity_hash
@@ -5919,32 +8023,37 @@ export function WalletApp() {
                       ? shortCredentialValue(linkedCredential.type, linkedCredential.value)
                       : '';
                     return (
-                      <article className="deposit-card" key={deposit.deposit_id}>
+                      <article
+                        className={`deposit-card${deposit.consumed ? ' is-settled' : ''}`}
+                        key={deposit.deposit_id}
+                      >
                         <div className="deposit-top">
                           <span className="asset-avatar identity-avatar"><ProviderLogo type={deposit.identity_type ?? 'wallet'} size={18} /></span>
                           <div className="deposit-info">
-                            <strong className="token-amount">
-                              <TokenLogo symbol={symbol} size={15} />
-                              <span>
-                                {hideBalances
-                                  ? HIDDEN_AMOUNT
-                                  : formatUnits(
-                                      deposit.net_amount || deposit.amount,
-                                      deposit.token_decimals,
-                                    )}{' '}
-                                {symbol}
-                              </span>
-                            </strong>
-                            <small>
+                            <div className="deposit-title-row">
+                              <strong className="token-amount">
+                                <TokenLogo symbol={symbol} size={16} />
+                                <span>
+                                  {hideBalances
+                                    ? HIDDEN_AMOUNT
+                                    : formatUnits(
+                                        deposit.net_amount || deposit.amount,
+                                        deposit.token_decimals,
+                                      )}{' '}
+                                  {symbol}
+                                </span>
+                              </strong>
+                              <div className="deposit-figures">
+                                <strong>{deposit.consumed ? settled : formatDeadline(deposit)}</strong>
+                              </div>
+                            </div>
+                            <small className="deposit-subtitle">
                               {deposit.identity_type
                                 ? `${displayIdentity(deposit.identity_type)} payment`
-                                : 'Stellar payment'}
+                                : 'Payment'}
                               {credentialText ? ` · ${credentialText}` : ''}
                               {' '}· from {shortAddress(deposit.funder_address)}
                             </small>
-                          </div>
-                          <div className="deposit-figures">
-                            <strong>{deposit.consumed ? settled : formatDeadline(deposit)}</strong>
                           </div>
                         </div>
                         <div className="deposit-bottom">
@@ -5962,15 +8071,20 @@ export function WalletApp() {
                             <span className="status-pill">{settled}</span>
                           ) : (
                             <button
-                              className="btn btn-primary btn-sm"
+                              className="btn btn-primary btn-sm deposit-claim-button"
                               onClick={() => void claimDeposit(deposit)}
                               disabled={
-                                claimingId !== null || !address || !deposit.claimable
+                                claimingId !== null ||
+                                !address ||
+                                !deposit.claimable ||
+                                mainnetNeedsFunding
                               }
                               title={
-                                !deposit.claimable
-                                  ? 'Checking this payment on-chain…'
-                                  : undefined
+                                mainnetNeedsFunding
+                                  ? 'Activate your wallet with a small XLM balance first.'
+                                  : !deposit.claimable
+                                    ? 'Checking this payment on-chain…'
+                                    : undefined
                               }
                             >
                               {claimingId === deposit.deposit_id
@@ -5986,23 +8100,37 @@ export function WalletApp() {
                   ) : (
                     <div className="empty-card">
                       <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
-                      <h2>No unclaimed payments</h2>
-                      <p>You&apos;re all caught up. Claimed payments are available under All.</p>
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => {
-                          setInboxFilter('all');
-                          setInboxPage(1);
-                        }}
-                      >
-                        View all payments
-                      </button>
+                      <h2>
+                        {inboxFilter === 'window-ended'
+                          ? 'No ended-window payments'
+                          : inboxFilter === 'all'
+                            ? 'No payments found'
+                            : 'No unclaimed payments'}
+                      </h2>
+                      <p>
+                        {inboxFilter === 'window-ended'
+                          ? 'Unclaimed payments past their refund window will appear here while they can still be claimed.'
+                          : inboxFilter === 'all'
+                            ? 'No payments were found for this filter.'
+                            : "You're all caught up. Claimed payments are available under All."}
+                      </p>
+                      {inboxFilter !== 'all' ? (
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => {
+                            setInboxFilter('all');
+                            setInboxPage(1);
+                          }}
+                        >
+                          View all payments
+                        </button>
+                      ) : null}
                     </div>
                   )}
-                  {inboxPageCount > 1 ? (
+                  {!inboxLoading && inboxPageCount > 1 ? (
                     <div className="portfolio-pagination">
                       <span className="portfolio-pagination-summary">
-                        Showing {inboxRangeStart}–{inboxRangeEnd} of {inboxFiltered.length}
+                        Showing {inboxRangeStart} to {inboxRangeEnd} of {inboxPagination.total}
                       </span>
                       <div className="portfolio-pagination-controls">
                         <button
@@ -6028,6 +8156,12 @@ export function WalletApp() {
                     </div>
                   ) : null}
                 </>
+              ) : inboxLoading ? (
+                <div className="empty-card" role="status">
+                  <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
+                  <h2>Loading payments…</h2>
+                  <p>Fetching your inbox.</p>
+                </div>
               ) : (
                 <div className="empty-card">
                   <span className="empty-icon big"><Icon name="inbox" size={24} /></span>
@@ -6045,18 +8179,22 @@ export function WalletApp() {
           ) : null}
 
           {section === 'send' ? (
-            <section className="view">
+            <section className="view send-view">
               <div className="view-head">
                 <div>
-                  <p className="overline">SEND STELLAR</p>
+                  <p className="overline">SEND</p>
                   <h1>Send a payment</h1>
                   <p className="view-subtitle">
-                    Pay someone by an identity, or send directly to a Stellar wallet
+                    Pay someone by an identity, or send directly to a wallet
                     address for free.
                   </p>
                 </div>
               </div>
               <form className="form-card" onSubmit={(event) => event.preventDefault()}>
+                <SendQrUpload
+                  disabled={sending}
+                  onScannedLink={applyPaymentLinkPrefill}
+                />
                 {prefillNotice ? (
                   <div className="send-prefill-banner" role="status">
                     <span>{prefillNotice}</span>
@@ -6088,6 +8226,8 @@ export function WalletApp() {
                               if (sending) return;
                               const next = !beneficiaryMenuOpen;
                               setBeneficiaryMenuOpen(next);
+                              setBeneficiarySuggestionsOpen(false);
+                              setBeneficiarySearch('');
                               setAssetMenuOpen(false);
                               setIdentityMenuOpen(false);
                               if (next) {
@@ -6120,11 +8260,30 @@ export function WalletApp() {
                           {beneficiaryMenuOpen ? (
                             <div
                               className="asset-picker-menu beneficiary-picker-menu"
-                              role="listbox"
                               aria-label="Saved beneficiaries"
                             >
-                              {beneficiaries.map((beneficiary) => {
-                                const expanded = expandedBeneficiaryId === beneficiary.id;
+                              <div className="beneficiary-search-wrap" role="search">
+                                <input
+                                  type="search"
+                                  className="beneficiary-search-input"
+                                  value={beneficiarySearch}
+                                  onChange={(event) => setBeneficiarySearch(event.target.value)}
+                                  placeholder="Search saved beneficiaries…"
+                                  aria-label="Search saved beneficiaries"
+                                  autoComplete="off"
+                                  disabled={sending}
+                                />
+                              </div>
+                              <div
+                                className="beneficiary-menu-list"
+                                role="listbox"
+                                aria-label="Saved beneficiaries"
+                              >
+                              {visibleBeneficiaries.length ? (
+                                visibleBeneficiaries.map((beneficiary) => {
+                                const expanded =
+                                  expandedBeneficiaryId === beneficiary.id ||
+                                  (beneficiarySearchActive && beneficiary.identities.length > 1);
                                 return (
                                   <div
                                     className="beneficiary-menu-group"
@@ -6243,7 +8402,13 @@ export function WalletApp() {
                                     ) : null}
                                   </div>
                                 );
-                              })}
+                                })
+                              ) : (
+                                <p className="beneficiary-menu-empty" role="status">
+                                  No saved beneficiary matches “{beneficiarySearch.trim()}”.
+                                </p>
+                              )}
+                              </div>
                             </div>
                           ) : null}
                         </div>
@@ -6260,6 +8425,7 @@ export function WalletApp() {
                       </div>
                     ) : null}
                   </div>
+                  <div className="recipient-input-wrap" ref={beneficiarySuggestionsRef}>
                   <div className="amount-field recipient-field">
                     <input
                       id="send-recipient"
@@ -6267,6 +8433,9 @@ export function WalletApp() {
                       onChange={(event) => {
                         const next = event.target.value;
                         setSendIdentityValue(next);
+                        setBeneficiarySuggestionsOpen(next.trim() !== '');
+                        setSelectedBeneficiaryId(null);
+                        setBeneficiaryName('');
                         if (sendState) setSendState('');
                         const candidate = next.trim();
                         const looksLikeWallet =
@@ -6284,13 +8453,23 @@ export function WalletApp() {
                           setIdentityMenuOpen(false);
                         }
                       }}
+                      onFocus={() => {
+                        if (sendIdentityValue.trim()) setBeneficiarySuggestionsOpen(true);
+                      }}
                       onBlur={() => setSendIdentityTouched(true)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Tab') setBeneficiarySuggestionsOpen(false);
+                      }}
                       placeholder={
                         IDENTITY_TYPES.find((item) => item.name === sendIdentityType)
                           ?.placeholder
                       }
                       maxLength={254}
                       autoComplete="off"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={recipientSuggestions.length > 0}
+                      aria-controls="send-beneficiary-suggestions"
                       aria-invalid={identityValidationError ? true : undefined}
                       disabled={sending}
                       required
@@ -6306,6 +8485,7 @@ export function WalletApp() {
                         className="asset-picker-trigger"
                         onClick={() => {
                           if (sending) return;
+                          setBeneficiarySuggestionsOpen(false);
                           setIdentityMenuOpen((open) => !open);
                           setAssetMenuOpen(false);
                           setBeneficiaryMenuOpen(false);
@@ -6337,6 +8517,9 @@ export function WalletApp() {
                               disabled={sending}
                               onClick={() => {
                                 setSendIdentityType(item.name);
+                                setSelectedBeneficiaryId(null);
+                                setBeneficiaryName('');
+                                setBeneficiarySuggestionsOpen(false);
                                 setIdentityMenuOpen(false);
                                 setSendState('');
                                 setSendIdentityTouched(false);
@@ -6358,10 +8541,98 @@ export function WalletApp() {
                       ) : null}
                     </div>
                   </div>
+                  {recipientSuggestions.length ? (
+                    <div
+                      className="beneficiary-suggestion-menu"
+                      id="send-beneficiary-suggestions"
+                      role="region"
+                      aria-label="Recipient suggestions"
+                    >
+                      {recipientSuggestions.map((suggestion) => {
+                        if (!suggestion.beneficiary) {
+                          const identity = suggestion.identity;
+                          return (
+                            <div
+                              className="beneficiary-suggestion recent"
+                              key={suggestion.key}
+                            >
+                              <button
+                                type="button"
+                                className="beneficiary-suggestion-main"
+                                onClick={() => applyRecentRecipient(identity)}
+                                disabled={sending}
+                                aria-label={`Use recent recipient ${displayIdentity(identity.type)} ${shortCredentialValue(identity.type, identity.value)}`}
+                              >
+                                <span className="beneficiary-suggestion-avatar">
+                                  <ProviderLogo type={identity.type} size={16} />
+                                </span>
+                                <span className="beneficiary-suggestion-copy">
+                                  <strong>
+                                    {shortCredentialValue(identity.type, identity.value)}
+                                  </strong>
+                                  <small>
+                                    Recent recipient · {displayIdentity(identity.type)}
+                                  </small>
+                                </span>
+                                <span className="beneficiary-suggestion-action">Use</span>
+                              </button>
+                            </div>
+                          );
+                        }
+                        const { beneficiary, identity } = suggestion;
+                        return (
+                          <div className="beneficiary-suggestion" key={suggestion.key}>
+                            <button
+                              type="button"
+                              className="beneficiary-suggestion-main"
+                              onClick={() =>
+                                applyBeneficiaryIdentity(beneficiary.id, identity)
+                              }
+                              disabled={sending}
+                            >
+                              <span className="beneficiary-suggestion-avatar">
+                                <ProviderLogo type={identity.type} size={16} />
+                              </span>
+                              <span className="beneficiary-suggestion-copy">
+                                <strong>{beneficiary.name}</strong>
+                                <small>
+                                  {beneficiary.identities
+                                    .map((item) => displayIdentity(item.type))
+                                    .join(' · ')}
+                                </small>
+                              </span>
+                              <span className="beneficiary-suggestion-action">Use</span>
+                            </button>
+                            <div className="beneficiary-suggestion-chips">
+                              {beneficiary.identities.map((item) => (
+                                <button
+                                  key={`${item.type}:${item.value}`}
+                                  type="button"
+                                  className="beneficiary-suggestion-chip"
+                                  onClick={() =>
+                                    applyBeneficiaryIdentity(beneficiary.id, item)
+                                  }
+                                  disabled={sending}
+                                  aria-label={`Use ${beneficiary.name}'s ${displayIdentity(item.type)} identity ${shortCredentialValue(item.type, item.value)}`}
+                                >
+                                  <ProviderLogo type={item.type} size={13} />
+                                  <span>{displayIdentity(item.type)}</span>
+                                  <small>
+                                    {shortCredentialValue(item.type, item.value)}
+                                  </small>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  </div>
                   <div className="field-meta recipient-field-meta">
                     <span>
                       {isDirectWalletSend
-                        ? 'Direct Stellar address transfer — no protocol fee'
+                        ? 'Direct wallet transfer with no protocol fee'
                         : `Paid to a ${displayIdentity(sendIdentityType).toLowerCase()} identity`}
                     </span>
                     <span>
@@ -6372,7 +8643,8 @@ export function WalletApp() {
                   </div>
                   {identityValidationError ? (
                     <p className="field-error" role="alert">
-                      {identityValidationError}
+                      <StatusIcon status="error" />
+                      <span>{identityValidationError}</span>
                     </p>
                   ) : null}
                   {!isDirectWalletSend && (recipientPreviewLoading || recipientPreview) ? (
@@ -6425,10 +8697,36 @@ export function WalletApp() {
                           </div>
                           <span className="recipient-preview-badge">Public profile</span>
                         </div>
+                      ) : recipientPreviewNeedsConfirmation &&
+                        recipientPreviewIsConfirmed ? null : recipientPreviewAwaitingConfirmation ? (
+                        <div
+                          className={`recipient-preview-note ${recipientPreview.status} has-action`}
+                          role="status"
+                        >
+                          <StatusIcon status={recipientPreview.status} />
+                          <span className="recipient-preview-note-copy">
+                            {recipientPreview.note ||
+                              'Recipient details could not be verified. Double-check the identity before sending.'}
+                          </span>
+                          <button
+                            type="button"
+                            className="recipient-confirm-button"
+                            onClick={confirmRecipientPreview}
+                            disabled={sending}
+                          >
+                            Confirm recipient
+                          </button>
+                        </div>
                       ) : (
-                        <p className="recipient-preview-note">
-                          {recipientPreview.note ||
-                            'Recipient details could not be verified. Double-check the identity before sending.'}
+                        <p
+                          className={`recipient-preview-note ${recipientPreview.status}`}
+                          role={recipientPreview.status === 'error' ? 'alert' : 'status'}
+                        >
+                          <StatusIcon status={recipientPreview.status} />
+                          <span>
+                            {recipientPreview.note ||
+                              'Recipient details could not be verified. Double-check the identity before sending.'}
+                          </span>
                         </p>
                       )
                     ) : null
@@ -6438,7 +8736,11 @@ export function WalletApp() {
                   <label htmlFor="send-amount">
                     {isDirectWalletSend ? 'Amount to send' : 'Amount recipient receives'}
                   </label>
-                  <div className="amount-field">
+                  <div
+                    className={`amount-field${
+                      sendAmountUsesAlmostAllBalance ? ' is-using-almost-all' : ''
+                    }`}
+                  >
                     <input
                       id="send-amount"
                       inputMode="decimal"
@@ -6454,6 +8756,16 @@ export function WalletApp() {
                       aria-invalid={sendAmountValidationError ? true : undefined}
                       required
                     />
+                    <button
+                      type="button"
+                      className="amount-max-button"
+                      onClick={() => void applyMaxSendAmount()}
+                      disabled={maxSendDisabled}
+                      aria-busy={applyingMax}
+                      aria-label={`Use maximum sendable ${selectedSendSymbol} amount`}
+                    >
+                      {applyingMax ? '…' : 'Max'}
+                    </button>
                     <div
                       className={`asset-picker ${assetMenuOpen ? 'open' : ''}`}
                       ref={assetMenuRef}
@@ -6495,6 +8807,7 @@ export function WalletApp() {
                                 disabled={sending}
                                 onClick={() => {
                                   setSendAssetKey(balance.asset);
+                                  setPendingPrefillAsset(null);
                                   setAssetMenuOpen(false);
                                   setSendState('');
                                 }}
@@ -6517,7 +8830,7 @@ export function WalletApp() {
                                       ? HIDDEN_AMOUNT
                                       : balance.valueUsd !== null
                                         ? formatUsd(balance.valueUsd)
-                                        : '—'}
+                                        : 'N/A'}
                                   </small>
                                 </span>
                               </button>
@@ -6538,20 +8851,35 @@ export function WalletApp() {
                         : 'USD value unavailable'}
                     </span>
                     <span>
-                      Available:{' '}
+                      Available to send:{' '}
                       {hideBalances
                         ? HIDDEN_AMOUNT
-                        : formatTokenAmount(selectedSendBalance?.amount ?? '0')}{' '}
+                        : formatTokenAmount(
+                            formatUnits(
+                              selectedSendSpendableStroops.toString(),
+                              7,
+                            ),
+                          )}{' '}
                       {selectedSendSymbol}
                     </span>
                   </div>
+                  {sendAmountUsesAlmostAllBalance && !sendAmountValidationError ? (
+                    <p className="field-warning" role="status">
+                      <StatusIcon status="warning" />
+                      <span>
+                        You&apos;re sending almost your entire {selectedSendSymbol} balance.
+                        Double-check the amount before sending.
+                      </span>
+                    </p>
+                  ) : null}
                   {sendAmountValidationError ? (
                     <p className="field-error" role="alert">
-                      {sendAmountValidationError}
+                      <StatusIcon status="error" />
+                      <span>{sendAmountValidationError}</span>
                     </p>
                   ) : null}
                 </div>
-                {showBeneficiarySave ? (
+                {showBeneficiarySave && !saveIdentityOwner ? (
                   <div className="beneficiary-save-block">
                     <div className="beneficiary-save-row">
                       <button
@@ -6592,24 +8920,8 @@ export function WalletApp() {
                       </span>
                     </div>
                     {saveBeneficiary ? (
-                      selectedBeneficiary ? (
-                        <div className="beneficiary-save-target">
-                          <span>
-                            Saving this identity to <strong>{selectedBeneficiary.name}</strong>.
-                          </span>
-                          <button
-                            type="button"
-                            className="beneficiary-clear-link"
-                            onClick={() => {
-                              setSelectedBeneficiaryId(null);
-                              setBeneficiaryName('');
-                            }}
-                            disabled={sending}
-                          >
-                            Save as new instead
-                          </button>
-                        </div>
-                      ) : (
+                      beneficiarySaveTarget.reason === 'new' ||
+                      beneficiarySaveTarget.reason === 'name' ? (
                         <div className="beneficiary-name-field">
                           <label htmlFor="beneficiary-name">Beneficiary name</label>
                           <input
@@ -6621,8 +8933,64 @@ export function WalletApp() {
                             autoComplete="off"
                             disabled={sending}
                           />
+                          {beneficiarySaveTarget.reason === 'name' &&
+                          beneficiarySaveTarget.target ? (
+                            <p className="beneficiary-name-hint success" role="status">
+                              <StatusIcon status="success" />
+                              <span>
+                                Existing beneficiary{' '}
+                                <strong>{beneficiarySaveTarget.target.name}</strong>{' '}
+                                matched. This identity will be added there.
+                              </span>
+                            </p>
+                          ) : beneficiarySaveIdentity ? (
+                            <p className="beneficiary-name-hint">
+                              Leave blank to save as{' '}
+                              {beneficiaryNameFallback(beneficiarySaveIdentity)}.
+                            </p>
+                          ) : null}
                         </div>
-                      )
+                      ) : saveTarget ? (
+                        <div
+                          className={`beneficiary-save-target${
+                            saveTargetTone ? ` ${saveTargetTone}` : ''
+                          }`}
+                        >
+                          <span className="beneficiary-save-message">
+                            {saveTargetTone ? (
+                              <StatusIcon status={saveTargetTone} />
+                            ) : null}
+                            <span>
+                              {beneficiarySaveTarget.reason === 'identity' ||
+                              saveTargetAlreadyHasIdentity ? (
+                                <>
+                                  Already saved to <strong>{saveTarget.name}</strong>. No
+                                  duplicate will be created.
+                                </>
+                              ) : (
+                                <>
+                                  Saving this identity to{' '}
+                                  <strong>{saveTarget.name}</strong>.
+                                </>
+                              )}
+                            </span>
+                          </span>
+                          {beneficiarySaveTarget.reason === 'selected' &&
+                          !saveTargetAlreadyHasIdentity ? (
+                            <button
+                              type="button"
+                              className="beneficiary-clear-link"
+                              onClick={() => {
+                                setSelectedBeneficiaryId(null);
+                                setBeneficiaryName('');
+                              }}
+                              disabled={sending}
+                            >
+                              Save as new instead
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null
                     ) : null}
                   </div>
                 ) : null}
@@ -6655,7 +9023,7 @@ export function WalletApp() {
                           </span>
                         </>
                       ) : (
-                        '—'
+                        'N/A'
                       )}
                     </strong>
                   </div>
@@ -6671,10 +9039,13 @@ export function WalletApp() {
                 </div>
                 <p className="form-note fee-note">
                   {isDirectWalletSend
-                    ? 'Address-to-address transfers are free and settle immediately. Stellar’s network base fee still applies.'
+                    ? 'Address-to-address transfers are free and settle immediately. The network base fee still applies.'
                     : `${
                         feePolicy ? formatFeeBps(sendFeeBps) : 'The protocol fee'
                       } is added on top of the amount you enter, so the recipient receives exactly what you type.`}
+                  {selectedSendBalance?.isNative
+                    ? ' Max keeps a small XLM reserve for network fees.'
+                    : ''}
                 </p>
                 {!isDirectWalletSend ? (
                   <div className="send-advanced">
@@ -6702,6 +9073,10 @@ export function WalletApp() {
                     </button>
                     {sendAdvancedOpen ? (
                       <div className="form-group send-advanced-panel" id="send-advanced-panel">
+                        <p className="send-advanced-intro">
+                          Choose how long the recipient has to claim this payment before
+                          you can refund it.
+                        </p>
                         <label htmlFor="send-expiry">Claim window</label>
                         <select
                           id="send-expiry"
@@ -6724,9 +9099,9 @@ export function WalletApp() {
                             id="send-expiry-custom"
                             type="number"
                             inputMode="decimal"
-                            min="0.001"
+                            min="1"
                             max="30"
-                            step="0.001"
+                            step="1"
                             value={sendCustomExpiryDays}
                             onChange={(event) => {
                               setSendCustomExpiryDays(event.target.value);
@@ -6740,17 +9115,30 @@ export function WalletApp() {
                         ) : null}
                         {sendExpiryError ? (
                           <p className="field-error" role="alert">
-                            {sendExpiryError}
+                            <StatusIcon status="error" />
+                            <span>{sendExpiryError}</span>
                           </p>
                         ) : null}
                         <p className="form-note">
                           {sendRefundExpiryDate
                             ? `Recipient can claim anytime. After ${formatExpiryDate(sendRefundExpiryDate)}, unclaimed funds can be refunded to you, minus the protocol fee.`
-                            : 'Enter a custom claim window between 1 minute and 30 days.'}
+                            : 'Enter a custom claim window between 1 day and 30 days.'}
                         </p>
                       </div>
                     ) : null}
                   </div>
+                ) : null}
+                {mainnetNeedsFunding ? (
+                  <p className="form-note funding-action-note" role="status">
+                    Add XLM to activate your wallet before sending.{' '}
+                    <button
+                      type="button"
+                      className="inline-link"
+                      onClick={openFundingNotice}
+                    >
+                      Fund wallet
+                    </button>
+                  </p>
                 ) : null}
                 <button
                   className={`btn btn-primary btn-block btn-lg send-hold-button ${
@@ -6760,10 +9148,17 @@ export function WalletApp() {
                   disabled={
                     sending ||
                     !address ||
+                    mainnetNeedsFunding ||
+                    recipientPreviewBlocking ||
                     (sendIdentityType === 'discord_oauth' &&
                       recipientPreview?.resolution === 'ambiguous') ||
                     (sendIdentityTouched && Boolean(identityValidationError)) ||
                     (sendAmountTouched && Boolean(sendAmountValidationError))
+                  }
+                  title={
+                    mainnetNeedsFunding
+                      ? 'Activate your wallet with a small XLM balance first.'
+                      : undefined
                   }
                   onPointerDown={(event) => {
                     if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -6808,9 +9203,6 @@ export function WalletApp() {
                         : `Hold ${SEND_HOLD_SECONDS}s to send payment`}
                   </span>
                 </button>
-                {sendState ? (
-                  <p className="form-message" role="status">{sendState}</p>
-                ) : null}
               </form>
             </section>
           ) : null}
@@ -6822,16 +9214,76 @@ export function WalletApp() {
                   <p className="overline">RECEIVE</p>
                   <h1>Receive payments</h1>
                   <p className="view-subtitle">
-                    Share your Stellar address, or let someone pay one of your identities.
+                    Share a linked identity to get paid, or share your wallet address.
                   </p>
                 </div>
               </div>
+
+              <div className="section-head receive-identities-head">
+                <h2>Get paid by identity</h2>
+                <button className="section-link" onClick={() => setSection('profile')}>
+                  Manage links
+                </button>
+              </div>
+              <div className="list-card">
+                {linkedIdentities.length ? (
+                  linkedIdentities.map((identity) => {
+                    const copyKey = `identity-${identity.type}-${identity.value}`;
+                    const displayValue = displayIdentityValue(
+                      identity.type,
+                      identity.value,
+                    );
+                    const copiedNow = copied === copyKey;
+                    return (
+                      <div
+                        className="identity-row"
+                        key={`${identity.type}:${identity.value}`}
+                      >
+                        <span className="asset-avatar provider-logo">
+                          <ProviderLogo type={identity.type} />
+                        </span>
+                        <div className="identity-info">
+                          <strong>{displayIdentity(identity.type)}</strong>
+                          <small>{displayValue}</small>
+                        </div>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary btn-sm identity-copy-button${
+                            copiedNow ? ' is-copied' : ''
+                          }`}
+                          onClick={() => void copyText(displayValue, copyKey)}
+                          aria-label={`Copy ${displayIdentity(identity.type)} ${displayValue}`}
+                        >
+                          <Icon name={copiedNow ? 'check' : 'copy'} size={14} />
+                          <span>{copiedNow ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="empty-state compact">
+                    <strong>No linked identities yet</strong>
+                    <p>Link an account in Profile so people can pay you by that identity.</p>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setSection('profile')}
+                    >
+                      Link an account
+                    </button>
+                  </div>
+                )}
+              </div>
+              <p className="page-note">
+                Payments sent to an identity wait in your Inbox until you claim them to this
+                wallet.
+              </p>
 
               <div className="receive-card">
                 <div className="receive-card-head">
                   <span className="asset-avatar native">H</span>
                   <div>
-                    <small>STELLAR WALLET</small>
+                    <small>WALLET</small>
                     <strong>Your receiving address</strong>
                   </div>
                 </div>
@@ -6851,56 +9303,11 @@ export function WalletApp() {
                   </button>
                 </div>
                 <p className="card-note">
-                  Send XLM or any Stellar asset to this address.
+                  Send XLM or any supported asset to this address.
                 </p>
               </div>
 
-              <ReceiveQrPanel
-                address={address}
-                identities={linkedIdentities}
-                onScannedLink={applyPaymentLinkPrefill}
-              />
-
-              <div className="section-head">
-                <h2>Pay to an identity</h2>
-                <button className="section-link" onClick={() => setSection('profile')}>
-                  Manage links
-                </button>
-              </div>
-              <div className="list-card">
-                {linkedIdentities.length ? (
-                  linkedIdentities.map((identity) => {
-                    const copyKey = `identity-${identity.type}-${identity.value}`;
-                    return (
-                      <div className="identity-row" key={`${identity.type}:${identity.value}`}>
-                        <span className="asset-avatar provider-logo">
-                          <ProviderLogo type={identity.type} />
-                        </span>
-                        <div className="identity-info">
-                          <strong>{displayIdentity(identity.type)}</strong>
-                          <small>{displayIdentityValue(identity.type, identity.value)}</small>
-                        </div>
-                        <button
-                          className="icon-button subtle"
-                          onClick={() => void copyText(displayIdentityValue(identity.type, identity.value), copyKey)}
-                          aria-label={`Copy ${displayIdentity(identity.type)}`}
-                        >
-                          <Icon name={copied === copyKey ? 'check' : 'copy'} size={16} />
-                        </button>
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="empty-state compact">
-                    <strong>No linked identities yet</strong>
-                    <p>Link an account in Profile so people can pay you by that identity.</p>
-                  </div>
-                )}
-              </div>
-              <p className="page-note">
-                Payments sent to an identity wait in your Inbox until you claim them to this
-                wallet.
-              </p>
+              <ReceiveQrPanel address={address} identities={linkedIdentities} />
             </section>
           ) : null}
 
@@ -6916,7 +9323,7 @@ export function WalletApp() {
                 <span className="empty-icon big"><Icon name="swap" size={26} /></span>
                 <h2>Swap is coming soon</h2>
                 <p>
-                  Token swaps aren&apos;t available yet. Your Stellar assets will work here
+                  Token swaps aren&apos;t available yet. Your assets will work here
                   when swaps launch.
                 </p>
                 <button className="btn btn-secondary" onClick={() => setSection('home')}>
@@ -6971,7 +9378,7 @@ export function WalletApp() {
                         {canUnlink ? (
                           <button
                             className="unlink-button"
-                            onClick={() => void unlinkIdentity(identity)}
+                            onClick={() => setPendingUnlink(identity)}
                             disabled={unlinkingKey !== null}
                             aria-label={`Unlink ${displayIdentity(identity.type)}`}
                           >
@@ -6993,24 +9400,63 @@ export function WalletApp() {
                 <>
                   <div className="section-head"><h2>Link another account</h2></div>
                   <div className="link-grid">
-                    {linkActions.map(({ type, action, label }) => (
-                      <button
-                        key={label}
-                        className="link-button"
-                        onClick={() => action()}
-                      >
-                        <span className="link-plus">
-                          <ProviderLogo type={type} size={14} />
-                        </span>
-                        <span>{label}</span>
-                      </button>
-                    ))}
+                    {linkActions.map(({ type, action, label }) => {
+                      const busy = linkingType === type;
+                      return (
+                        <button
+                          key={label}
+                          className={`link-button ${busy ? 'active' : ''}`}
+                          onClick={() => runLinkAction(type, label, action)}
+                          disabled={linkingType !== null}
+                          aria-busy={busy || undefined}
+                        >
+                          <span className="link-plus">
+                            <ProviderLogo type={type} size={14} />
+                          </span>
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
+                  {linkingType ? (
+                    <p className="link-status" role="status" aria-live="polite">
+                      <span className="link-spinner" aria-hidden="true" />
+                      <span>
+                        {`Opening ${
+                          linkActions.find((item) => item.type === linkingType)?.label ??
+                          'sign-in'
+                        }…`}
+                      </span>
+                    </p>
+                  ) : null}
                 </>
               ) : null}
               <p className="page-note">
                 Linked identities let people send you payments without your wallet address.
               </p>
+
+              <div className="section-head"><h2>Security</h2></div>
+              <div className="settings-card">
+                <div className="setting-row">
+                  <div>
+                    <strong>Auto-lock</strong>
+                    <small>Sign out after inactivity</small>
+                  </div>
+                  <select
+                    className="settings-select"
+                    aria-label="Auto-lock inactivity timer"
+                    value={idleLockMinutes}
+                    onChange={(event) => chooseIdleLockMinutes(Number(event.target.value))}
+                  >
+                    {IDLE_LOCK_OPTIONS.map((minutes) => (
+                      <option key={minutes} value={minutes}>
+                        {formatIdleLockDuration(minutes)}
+                        {minutes === DEFAULT_IDLE_LOCK_MINUTES ? ' (default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
 
               <div className="section-head"><h2>Appearance</h2></div>
               <div className="settings-card">
@@ -7022,13 +9468,13 @@ export function WalletApp() {
                   <div className="segmented">
                     <button
                       className={theme === 'light' ? 'active' : ''}
-                      onClick={() => setTheme('light')}
+                      onClick={() => onThemeChange('light')}
                     >
                       <Icon name="sun" size={15} />Light
                     </button>
                     <button
                       className={theme === 'dark' ? 'active' : ''}
-                      onClick={() => setTheme('dark')}
+                      onClick={() => onThemeChange('dark')}
                     >
                       <Icon name="moon" size={15} />Dark
                     </button>
@@ -7036,38 +9482,139 @@ export function WalletApp() {
                 </div>
               </div>
 
-              <button className="signout-button" onClick={handleSignOut}>
-                <Icon name="logout" size={16} />Sign out
+              <button
+                className="signout-button"
+                onClick={handleSignOut}
+                disabled={signingOut}
+              >
+                <Icon name="logout" size={16} />
+                {signingOut ? 'Signing out…' : 'Sign out'}
               </button>
             </section>
           ) : null}
         </main>
       </div>
 
-      <nav className="mobile-tabbar" aria-label="Wallet navigation">
-        {NAV_ITEMS.filter((item) => item.id !== 'swap').map((item) => (
-          <button
-            key={item.id}
-            className={section === item.id ? 'active' : ''}
-            onClick={() => setSection(item.id)}
-            aria-current={section === item.id ? 'page' : undefined}
-          >
-            <span className="tab-icon">
-              <Icon name={item.icon} size={20} />
-              {item.id === 'inbox' && pendingInboxCount > 0 ? (
-                <i className="tab-dot" />
-              ) : null}
-            </span>
-            <span>{item.label}</span>
-          </button>
-        ))}
-      </nav>
+      {createPortal(
+        <nav className="mobile-tabbar" aria-label="Wallet navigation">
+          {NAV_ITEMS.filter((item) => item.id !== 'swap').map((item) => (
+            <button
+              key={item.id}
+              className={section === item.id ? 'active' : ''}
+              onClick={() => setSection(item.id)}
+              aria-label={
+                item.id === 'inbox' && pendingInboxCount > 0
+                  ? `${item.label}, ${pendingInboxCount} unclaimed`
+                  : item.label
+              }
+              aria-current={section === item.id ? 'page' : undefined}
+            >
+              <span className="tab-icon">
+                <NavIcon name={item.icon} size={21} />
+                {item.id === 'inbox' && pendingInboxCount > 0 ? (
+                  <i className="tab-badge" aria-hidden="true">
+                    {pendingInboxCount > 9 ? '9+' : pendingInboxCount}
+                  </i>
+                ) : null}
+              </span>
+              <span className="tab-label">{item.label}</span>
+            </button>
+          ))}
+        </nav>,
+        document.body,
+      )}
 
-      {claimAllOpen && feePolicy ? (
+      {activeActionLabels.length > 0 ? (
+        <div
+          className="action-progress"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          <span className="action-progress-bar" aria-hidden="true" />
+          <span className="action-progress-spinner" aria-hidden="true" />
+          <span className="action-progress-copy">
+            <strong>
+              {activeActionLabels.length === 1
+                ? 'Performing 1 action'
+                : `Performing ${activeActionLabels.length} actions`}
+            </strong>
+            <small>{activeActionDetail}</small>
+          </span>
+        </div>
+      ) : null}
+
+      {pendingUnlink ? (
         <div
           className="success-overlay"
           role="presentation"
-          onClick={() => setClaimAllOpen(false)}
+          onClick={() => setPendingUnlink(null)}
+        >
+          <div
+            className="success-dialog claim-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="unlink-confirm-title"
+            aria-describedby="unlink-confirm-description"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setPendingUnlink(null)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <p className="overline">UNLINK ACCOUNT</p>
+            <h2 id="unlink-confirm-title">
+              Unlink {displayIdentity(pendingUnlink.type)}?
+            </h2>
+            <p className="success-recipient" id="unlink-confirm-description">
+              People won’t be able to send you new payments with this account. You can
+              link it again later.
+            </p>
+            <div className="success-details claim-confirm-details">
+              <div>
+                <span>Account</span>
+                <strong>{displayIdentity(pendingUnlink.type)}</strong>
+              </div>
+              <div>
+                <span>Handle</span>
+                <strong>
+                  {displayIdentityValue(pendingUnlink.type, pendingUnlink.value)}
+                </strong>
+              </div>
+            </div>
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setPendingUnlink(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={confirmUnlinkIdentity}
+              >
+                Unlink account
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {claimAllOpen && feePolicy && claimAllTargets.length > 1 ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => {
+            if (claimingId === 'all') return;
+            setClaimAllOpen(false);
+            setClaimAllTargets([]);
+          }}
         >
           <div
             className="success-dialog claim-confirm-dialog"
@@ -7079,7 +9626,12 @@ export function WalletApp() {
             <button
               type="button"
               className="success-close"
-              onClick={() => setClaimAllOpen(false)}
+              onClick={() => {
+                if (claimingId === 'all') return;
+                setClaimAllOpen(false);
+                setClaimAllTargets([]);
+              }}
+              disabled={claimingId === 'all'}
               aria-label="Close"
             >
               ×
@@ -7087,7 +9639,7 @@ export function WalletApp() {
             <p className="overline">CLAIM ALL</p>
             <h2 id="claim-all-title">Approve Claim all?</h2>
             <p className="success-recipient">
-              Claim {claimableDeposits.length} payments in one transaction. Single claims
+              Claim {claimAllTargets.length} payments in one transaction. Single claims
               are always free; Claim all includes a {formatFeeBps(feePolicy.bulkClaimFeeBps)}{' '}
               convenience fee.
             </p>
@@ -7134,7 +9686,11 @@ export function WalletApp() {
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setClaimAllOpen(false)}
+                onClick={() => {
+                  setClaimAllOpen(false);
+                  setClaimAllTargets([]);
+                }}
+                disabled={claimingId === 'all'}
               >
                 Cancel
               </button>
@@ -7142,8 +9698,11 @@ export function WalletApp() {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void claimAllDeposits()}
+                disabled={claimingId !== null}
               >
-                Approve &amp; claim {claimableDeposits.length}
+                {claimingId === 'all'
+                  ? 'Claiming…'
+                  : `Approve & claim ${claimAllTargets.length}`}
               </button>
             </div>
           </div>
@@ -7230,73 +9789,88 @@ export function WalletApp() {
             <div className="receipt-actions">
               <SocialShareButton
                 className="btn btn-secondary btn-sm"
-                title="HandlePay payment"
+                title="Fliud payment"
                 text={receiptShareSummary(buildSendReceipt(sendSuccess))}
                 url={explorerTxUrl(sendSuccess.txHash)}
                 onNotice={setReceiptMessage}
+                disabled={dialogReceiptFlight.activeKey !== null}
               />
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildSendReceipt(sendSuccess);
-                  const base = `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}`;
-                  void shareReceiptPng(
-                    receipt,
-                    `${base}.png`,
-                    'HandlePay receipt',
-                    `${receipt.amount} · ${receipt.overline}`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'send-share',
+                    async () => {
+                      const receipt = buildSendReceipt(sendSuccess);
+                      const base = `fliud-receipt-${sendSuccess.txHash.slice(0, 8)}`;
+                      const result = await shareReceiptPng(
+                        receipt,
+                        `${base}.png`,
+                        'Fliud receipt',
+                        `${receipt.amount} · ${receipt.overline}`,
+                      );
+                      return result === 'downloaded'
+                        ? 'Receipt image downloaded. Attach it to share it.'
+                        : '';
+                    },
+                    'Could not create the receipt image.',
                   )
-                    .then((result) => {
-                      if (result === 'downloaded') {
-                        setReceiptMessage('Receipt image downloaded. Attach it to share it.');
-                      } else if (result === 'shared') {
-                        setReceiptMessage('');
-                      }
-                    })
-                    .catch(() =>
-                      setReceiptMessage('Could not create the receipt image.'),
-                    );
-                }}
+                }
               >
                 <Icon name="share" size={14} />
-                Share PNG
+                {dialogReceiptFlight.activeKey === 'send-share'
+                  ? 'Preparing…'
+                  : 'Share PNG'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildSendReceipt(sendSuccess);
-                  void downloadReceiptPng(
-                    receipt,
-                    `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}.png`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'send-png',
+                    async () => {
+                      const receipt = buildSendReceipt(sendSuccess);
+                      await downloadReceiptPng(
+                        receipt,
+                        `fliud-receipt-${sendSuccess.txHash.slice(0, 8)}.png`,
+                      );
+                      return 'PNG receipt downloaded.';
+                    },
+                    'Could not create the receipt image.',
                   )
-                    .then(() => setReceiptMessage('PNG receipt downloaded.'))
-                    .catch(() =>
-                      setReceiptMessage('Could not create the receipt image.'),
-                    );
-                }}
+                }
               >
                 <Icon name="download" size={14} />
-                Download PNG
+                {dialogReceiptFlight.activeKey === 'send-png'
+                  ? 'Preparing…'
+                  : 'Download PNG'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildSendReceipt(sendSuccess);
-                  void downloadReceiptPdf(
-                    receipt,
-                    `handlepay-receipt-${sendSuccess.txHash.slice(0, 8)}.pdf`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'send-pdf',
+                    async () => {
+                      const receipt = buildSendReceipt(sendSuccess);
+                      await downloadReceiptPdf(
+                        receipt,
+                        `fliud-receipt-${sendSuccess.txHash.slice(0, 8)}.pdf`,
+                      );
+                      return 'PDF receipt downloaded.';
+                    },
+                    'Could not create the PDF receipt.',
                   )
-                    .then(() => setReceiptMessage('PDF receipt downloaded.'))
-                    .catch(() =>
-                      setReceiptMessage('Could not create the PDF receipt.'),
-                    );
-                }}
+                }
               >
                 <Icon name="download" size={14} />
-                PDF receipt
+                {dialogReceiptFlight.activeKey === 'send-pdf'
+                  ? 'Preparing…'
+                  : 'PDF receipt'}
               </button>
             </div>
             {receiptMessage ? (
@@ -7313,7 +9887,7 @@ export function WalletApp() {
                   setSection('portfolio');
                 }}
               >
-                View portfolio
+                View transactions
               </button>
               <button
                 type="button"
@@ -7397,7 +9971,7 @@ export function WalletApp() {
               )}
             </h2>
             <p className="success-recipient">
-              {actionIsRefund ? 'Returned to your Stellar wallet' : 'Added to your Stellar wallet'}
+              {actionIsRefund ? 'Returned to your wallet' : 'Added to your wallet'}
               {address ? ` · ${shortAddress(address)}` : ''}.
             </p>
             <div className="success-details">
@@ -7449,73 +10023,88 @@ export function WalletApp() {
             <div className="receipt-actions">
               <SocialShareButton
                 className="btn btn-secondary btn-sm"
-                title="HandlePay payment"
+                title="Fliud payment"
                 text={receiptShareSummary(buildActionReceipt(actionSuccess, address))}
                 url={explorerTxUrl(actionSuccess.txHash)}
                 onNotice={setReceiptMessage}
+                disabled={dialogReceiptFlight.activeKey !== null}
               />
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildActionReceipt(actionSuccess, address);
-                  const base = `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}`;
-                  void shareReceiptPng(
-                    receipt,
-                    `${base}.png`,
-                    'HandlePay receipt',
-                    `${receipt.amount} · ${receipt.overline}`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'action-share',
+                    async () => {
+                      const receipt = buildActionReceipt(actionSuccess, address);
+                      const base = `fliud-receipt-${actionSuccess.txHash.slice(0, 8)}`;
+                      const result = await shareReceiptPng(
+                        receipt,
+                        `${base}.png`,
+                        'Fliud receipt',
+                        `${receipt.amount} · ${receipt.overline}`,
+                      );
+                      return result === 'downloaded'
+                        ? 'Receipt image downloaded. Attach it to share it.'
+                        : '';
+                    },
+                    'Could not create the receipt image.',
                   )
-                    .then((result) => {
-                      if (result === 'downloaded') {
-                        setReceiptMessage('Receipt image downloaded. Attach it to share it.');
-                      } else if (result === 'shared') {
-                        setReceiptMessage('');
-                      }
-                    })
-                    .catch(() =>
-                      setReceiptMessage('Could not create the receipt image.'),
-                    );
-                }}
+                }
               >
                 <Icon name="share" size={14} />
-                Share PNG
+                {dialogReceiptFlight.activeKey === 'action-share'
+                  ? 'Preparing…'
+                  : 'Share PNG'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildActionReceipt(actionSuccess, address);
-                  void downloadReceiptPng(
-                    receipt,
-                    `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}.png`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'action-png',
+                    async () => {
+                      const receipt = buildActionReceipt(actionSuccess, address);
+                      await downloadReceiptPng(
+                        receipt,
+                        `fliud-receipt-${actionSuccess.txHash.slice(0, 8)}.png`,
+                      );
+                      return 'PNG receipt downloaded.';
+                    },
+                    'Could not create the receipt image.',
                   )
-                    .then(() => setReceiptMessage('PNG receipt downloaded.'))
-                    .catch(() =>
-                      setReceiptMessage('Could not create the receipt image.'),
-                    );
-                }}
+                }
               >
                 <Icon name="download" size={14} />
-                Download PNG
+                {dialogReceiptFlight.activeKey === 'action-png'
+                  ? 'Preparing…'
+                  : 'Download PNG'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const receipt = buildActionReceipt(actionSuccess, address);
-                  void downloadReceiptPdf(
-                    receipt,
-                    `handlepay-receipt-${actionSuccess.txHash.slice(0, 8)}.pdf`,
+                disabled={dialogReceiptFlight.activeKey !== null}
+                onClick={() =>
+                  runDialogReceiptAction(
+                    'action-pdf',
+                    async () => {
+                      const receipt = buildActionReceipt(actionSuccess, address);
+                      await downloadReceiptPdf(
+                        receipt,
+                        `fliud-receipt-${actionSuccess.txHash.slice(0, 8)}.pdf`,
+                      );
+                      return 'PDF receipt downloaded.';
+                    },
+                    'Could not create the PDF receipt.',
                   )
-                    .then(() => setReceiptMessage('PDF receipt downloaded.'))
-                    .catch(() =>
-                      setReceiptMessage('Could not create the PDF receipt.'),
-                    );
-                }}
+                }
               >
                 <Icon name="download" size={14} />
-                PDF receipt
+                {dialogReceiptFlight.activeKey === 'action-pdf'
+                  ? 'Preparing…'
+                  : 'PDF receipt'}
               </button>
             </div>
             {receiptMessage ? (
@@ -7532,7 +10121,7 @@ export function WalletApp() {
                   setSection('portfolio');
                 }}
               >
-                View portfolio
+                View transactions
               </button>
               <button
                 type="button"
@@ -7542,6 +10131,166 @@ export function WalletApp() {
                 Done
               </button>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {accountReadyNotice ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => setAccountReadyNotice(null)}
+        >
+          <div
+            className="success-dialog account-ready-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="account-ready-title"
+            aria-describedby="account-ready-description"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setAccountReadyNotice(null)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="success-emblem" aria-hidden="true">
+              <span className="success-ring ring-one" />
+              <span className="success-ring ring-two" />
+              <span className="success-spark spark-one" />
+              <span className="success-spark spark-two" />
+              <span className="success-spark spark-three" />
+              <span className="success-spark spark-four" />
+              <span className="success-badge">
+                <svg viewBox="0 0 48 48" fill="none">
+                  <path className="success-check" d="M14.5 25.5 21.5 32.5 34 19" />
+                </svg>
+              </span>
+            </div>
+            <p className="overline">TESTNET WALLET READY</p>
+            <h2 id="account-ready-title">Your wallet is activated</h2>
+            <p className="success-recipient" id="account-ready-description">
+              We automatically activated your wallet with 10,000 test XLM so you
+              can try sending and claiming right away. This is testnet only.
+            </p>
+            <div className="success-details">
+              <div>
+                <span>Status</span>
+                <strong>Activated &amp; funded</strong>
+              </div>
+              <div>
+                <span>Test funds</span>
+                <strong>10,000 test XLM</strong>
+              </div>
+              <div>
+                <span>Wallet</span>
+                <strong>{shortAddress(accountReadyNotice)}</strong>
+              </div>
+            </div>
+            <div className="success-actions single-action">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setAccountReadyNotice(null)}
+              >
+                Start using Fliud
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {fundingNoticeAddress ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => setFundingNoticeAddress(null)}
+        >
+          <div
+            className="success-dialog funding-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="funding-title"
+            aria-describedby="funding-description"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setFundingNoticeAddress(null)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="funding-emblem" aria-hidden="true">
+              <Icon name="wallet" size={38} />
+            </div>
+            <p className="overline">MAINNET WALLET SETUP</p>
+            <h2 id="funding-title">Fund your wallet to activate it</h2>
+            <p className="success-recipient" id="funding-description">
+              Send XLM to your wallet address from another wallet or exchange. We
+              detect it automatically while this dialog is open, then Fliud adds
+              your USDC and USDT trustlines for you.
+            </p>
+            <div className="funding-address-box">
+              <span>Your wallet address</span>
+              <code>{fundingNoticeAddress}</code>
+            </div>
+            <div className="success-details">
+              <div>
+                <span>Recommended</span>
+                <strong>2 XLM or more</strong>
+              </div>
+              <div>
+                <span>Covers</span>
+                <strong>Account + trustlines</strong>
+              </div>
+              <div>
+                <span>Status</span>
+                <strong>Checking automatically</strong>
+              </div>
+            </div>
+            <p className="funding-note">
+              The network requires a small XLM balance to open a wallet. 2 XLM
+              covers the account reserve and the 0.5 XLM reserve for each token
+              trustline; network fees are fractions of a cent. We check
+              automatically while this dialog is open; you can close it and reopen
+              it anytime from the activation banner.
+            </p>
+            {fundingCheckMessage ? (
+              <p className="funding-check-message" role="status">
+                {fundingCheckMessage}
+              </p>
+            ) : null}
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() =>
+                  void copyText(fundingNoticeAddress, 'funding-copy')
+                }
+              >
+                {copied === 'funding-copy' ? 'Copied' : 'Copy address'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setFundingNoticeAddress(null)}
+              >
+                I&apos;ll fund it later
+              </button>
+            </div>
+            <button
+              type="button"
+              className="funding-check-link"
+              disabled={fundingCheckLoading}
+              onClick={() => void checkFundingStatus()}
+            >
+              {fundingCheckLoading ? 'Checking…' : 'Already funded? Check now'}
+            </button>
           </div>
         </div>
       ) : null}

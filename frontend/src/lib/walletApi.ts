@@ -18,12 +18,19 @@ export type WalletBalance = {
   valueUsd: number | null;
 };
 
+export type WalletPricingMeta = {
+  stale: boolean;
+  retryAfterMs: number | null;
+};
+
 export type WalletBalances = {
   address: string | null;
   accountExists: boolean;
   balances: WalletBalance[];
   totalUsd: number;
   hasUnpricedBalances: boolean;
+  nativeReserve?: string;
+  pricing?: WalletPricingMeta;
 };
 
 export type InboxDeposit = {
@@ -48,7 +55,32 @@ export type InboxDeposit = {
   claimable: boolean;
 };
 
-export type WalletInbox = { synced: boolean; deposits: InboxDeposit[] };
+export type InboxFilter = 'unclaimed' | 'window-ended' | 'all';
+
+export type WalletInboxCounts = {
+  all: number;
+  unclaimed: number;
+  windowEnded: number;
+};
+
+export type WalletInboxPagination = {
+  page: number;
+  pageSize: number;
+  total: number;
+  pageCount: number;
+};
+
+export type WalletInbox = {
+  synced: boolean;
+  deposits: InboxDeposit[];
+  counts: WalletInboxCounts;
+  pagination: WalletInboxPagination;
+};
+
+export type WalletClaimableInbox = {
+  synced: boolean;
+  deposits: InboxDeposit[];
+};
 
 export type WalletActivity = InboxDeposit & {
   direction: 'sent' | 'received';
@@ -70,6 +102,7 @@ export type RecipientPreview = {
   bio: string | null;
   profileUrl: string | null;
   note: string;
+  status: 'success' | 'warning' | 'error';
   resolution?: 'exact' | 'resolved' | 'ambiguous' | 'fallback' | null;
   resolvedIdentity?: string | null;
   resolutionMatches?: string[] | null;
@@ -153,7 +186,19 @@ export const registerWallet = (token: string, address: string) =>
     body: JSON.stringify({ address }),
   });
 export const getWalletBalances = (token: string) => request<WalletBalances>('/balances', token);
-export const getWalletInbox = (token: string) => request<WalletInbox>('/inbox', token);
+export const getWalletInbox = (
+  token: string,
+  params?: { filter?: InboxFilter; page?: number; pageSize?: number },
+) => {
+  const search = new URLSearchParams();
+  if (params?.filter) search.set('filter', params.filter);
+  if (params?.page) search.set('page', String(params.page));
+  if (params?.pageSize) search.set('pageSize', String(params.pageSize));
+  const query = search.toString();
+  return request<WalletInbox>(`/inbox${query ? `?${query}` : ''}`, token);
+};
+export const getWalletClaimableInbox = (token: string) =>
+  request<WalletClaimableInbox>('/inbox/claimable', token);
 export const getWalletActivity = (token: string) =>
   request<WalletActivityResponse>('/activity', token);
 export const getRecipientPreview = (token: string, type: string, value: string) =>

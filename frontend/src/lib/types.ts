@@ -58,11 +58,11 @@ export function identityTypeByName(name: string) {
   return IDENTITY_TYPES.find((t) => t.name === name) ?? IDENTITY_TYPES[0];
 }
 
-export const IDENTITY_DOMAIN_PREFIX = "handlepay.identity.v1";
-export const MIN_REFUND_WINDOW = 60n;
+export const IDENTITY_DOMAIN_PREFIX = "fliud.identity.v1";
+export const MIN_REFUND_WINDOW = 24n * 60n * 60n;
 export const MAX_REFUND_WINDOW = 30n * 24n * 60n * 60n;
 
-/** Match circuit/src/identity.nr and handlepay-types::normalize_identity_value. */
+/** Match circuit/src/identity.nr and fliud-types::normalize_identity_value. */
 export function normalizeIdentityValue(
   type: IdentityTypeName,
   value: string,
@@ -84,7 +84,7 @@ export function displayIdentityValue(type: string, value: string): string {
   return value;
 }
 
-/** sha256("handlepay.identity.v1" || type_id || normalized_value), matching the circuit and contract. */
+/** sha256("fliud.identity.v1" || type_id || normalized_value), matching the circuit and contract. */
 export async function identityHashHex(
   type: IdentityTypeName,
   value: string,
@@ -150,7 +150,7 @@ export function validateIdentityValue(
     case "discord_oauth":
       return /^[A-Za-z0-9_.]{2,32}(?:#\d{1,4})?$/.test(value)
         ? null
-        : "Enter a Discord username without @ (2–32 letters, numbers, dots, or underscores), optionally with #discriminator.";
+        : "Enter a Discord username without @ (2 to 32 letters, numbers, dots, or underscores), optionally with #discriminator.";
     case "github_oauth":
       return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(value)
         ? null
@@ -158,11 +158,11 @@ export function validateIdentityValue(
     case "telegram":
       return /^[A-Za-z0-9_]{2,32}$/.test(value)
         ? null
-        : "Enter a Telegram username without @ (2–32 letters, numbers, or underscores).";
+        : "Enter a Telegram username without @ (2 to 32 letters, numbers, or underscores).";
     case "tiktok_oauth":
       return /^[A-Za-z0-9_.]{2,24}$/.test(value)
         ? null
-        : "Enter a TikTok username without @ (2–24 letters, numbers, dots, or underscores).";
+        : "Enter a TikTok username without @ (2 to 24 letters, numbers, dots, or underscores).";
     case "instagram_oauth":
       return /^[A-Za-z0-9_.]{1,30}$/.test(value)
         ? null
@@ -174,6 +174,6 @@ export function validateIdentityValue(
     case "wallet":
       return isValidStellarPublicKey(value)
         ? null
-        : "Enter a valid Stellar wallet address starting with G.";
+        : "Enter a valid wallet address starting with G.";
   }
 }
