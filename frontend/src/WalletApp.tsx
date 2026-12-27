@@ -128,6 +128,7 @@ function triggerHaptic(durationMs: number) {
 
 const DEFAULT_IDLE_LOCK_MINUTES = 10;
 const IDLE_LOCK_MINUTES_STORAGE_KEY = 'fliud-idle-lock-minutes';
+const LAST_ACTIVITY_STORAGE_KEY = 'fliud-last-activity-at-v1';
 const SECTION_STORAGE_KEY = 'fliud-active-section-v1';
 const IDLE_LOCK_OPTIONS = [1, 5, 10, 15, 30, 60] as const;
 const PORTFOLIO_PAGE_SIZE = 8;
@@ -141,6 +142,31 @@ function readIdleLockMinutes() {
     // Fall back to the default when storage is unavailable.
   }
   return DEFAULT_IDLE_LOCK_MINUTES;
+}
+
+function readLastActivityAt() {
+  try {
+    const stored = Number(localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY));
+    return Number.isFinite(stored) && stored > 0 ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastActivityAt(timestamp: number) {
+  try {
+    localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(timestamp));
+  } catch {
+    // Persistence is best-effort when storage is unavailable.
+  }
+}
+
+function clearLastActivityAt() {
+  try {
+    localStorage.removeItem(LAST_ACTIVITY_STORAGE_KEY);
+  } catch {
+    // Ignore storage access failures.
+  }
 }
 
 function writeIdleLockMinutes(minutes: number) {
@@ -3801,6 +3827,7 @@ export function WalletApp({
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState('');
   const [idleLocked, setIdleLocked] = useState(false);
+  const [sessionCheckComplete, setSessionCheckComplete] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [linkingType, setLinkingType] = useState<string | null>(null);
   const [loginStarting, setLoginStarting] = useState(false);
@@ -3869,6 +3896,7 @@ export function WalletApp({
     setSigningOut(true);
     clearPendingPaymentLink();
     clearWalletCache();
+    clearLastActivityAt();
     setSection('home');
     clearStoredSection();
     resetWalletState();
@@ -3947,6 +3975,7 @@ export function WalletApp({
   const inboxFilterRef = useRef<InboxFilter>('unclaimed');
   const inboxPageRef = useRef(1);
   const signingOutRef = useRef(false);
+  const wasAuthenticatedRef = useRef(false);
   const loginLockRef = useRef(false);
   const loginResetTimer = useRef<number | null>(null);
   const linkLockRef = useRef(false);
@@ -4388,7 +4417,30 @@ export function WalletApp({
   );
 
   useEffect(() => {
-    if (!ready || !authenticated) return;
+    if (!ready) return;
+    if (!authenticated) {
+      clearLastActivityAt();
+      wasAuthenticatedRef.current = false;
+      setSessionCheckComplete(false);
+      return;
+    }
+    if (wasAuthenticatedRef.current) return;
+    wasAuthenticatedRef.current = true;
+    const now = Date.now();
+    const storedLastActivity = readLastActivityAt();
+    const idleLockMs = idleLockMinutes * 60 * 1000;
+    if (storedLastActivity !== null && now - storedLastActivity >= idleLockMs) {
+      clearLastActivityAt();
+      setIdleLocked(true);
+      void logout();
+    } else {
+      writeLastActivityAt(now);
+    }
+    setSessionCheckComplete(true);
+  }, [ready, authenticated, idleLockMinutes, logout]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || !sessionCheckComplete || idleLocked) return;
     if (
       sending ||
       claimingId !== null ||
@@ -4403,6 +4455,7 @@ export function WalletApp({
     }
     const idleLockMs = idleLockMinutes * 60 * 1000;
     let lastActivity = Date.now();
+    writeLastActivityAt(lastActivity);
     let timeoutId: number | null = null;
     let cancelled = false;
 
@@ -4412,6 +4465,7 @@ export function WalletApp({
         scheduleLock();
         return;
       }
+      clearLastActivityAt();
       setIdleLocked(true);
       void logout();
     }
@@ -4427,11 +4481,20 @@ export function WalletApp({
       const now = Date.now();
       if (now - lastActivity < 1000) return;
       lastActivity = now;
+      writeLastActivityAt(now);
       scheduleLock();
     }
 
+    function persistActivity() {
+      writeLastActivityAt(lastActivity);
+    }
+
     function onVisibilityChange() {
-      if (document.visibilityState === 'visible') lockIfIdle();
+      if (document.visibilityState === 'visible') {
+        lockIfIdle();
+      } else {
+        persistActivity();
+      }
     }
 
     const activityEvents = [
@@ -4447,6 +4510,7 @@ export function WalletApp({
       window.addEventListener(eventName, markActive, { passive: true, capture: true });
     }
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', persistActivity);
     scheduleLock();
 
     return () => {
@@ -4456,10 +4520,13 @@ export function WalletApp({
         window.removeEventListener(eventName, markActive, { capture: true });
       }
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', persistActivity);
     };
   }, [
     ready,
     authenticated,
+    sessionCheckComplete,
+    idleLocked,
     logout,
     sending,
     claimingId,
@@ -6592,6 +6659,15 @@ export function WalletApp({
       <StatusScreen
         message="Opening Fliud"
         detail="Preparing your secure wallet session."
+      />
+    );
+  }
+
+  if (authenticated && !sessionCheckComplete) {
+    return (
+      <StatusScreen
+        message="Checking your session"
+        detail="Verifying your auto-lock window."
       />
     );
   }

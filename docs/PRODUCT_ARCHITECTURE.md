@@ -402,8 +402,9 @@ Fliud Web/PWA (React)
   an admin-only withdrawal path.
 - Test that claims can only pay the wallet hash in the proof, that callers cannot redirect, that a
   deposit cannot be claimed/refunded twice, and that replay/stale/revoked-key cases fail as intended.
-- Session idle auto-lock signs users out after inactivity and clears cached wallet data; no custom
-  biometric secret or credential is stored locally.
+- Session idle auto-lock signs users out after inactivity, including when a closed tab is reopened
+  after the configured window, and clears cached wallet data; no custom biometric secret or
+  credential is stored locally.
 
 ## Platforms
 

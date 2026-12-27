@@ -50,7 +50,7 @@ Production-standard Fliud wallet with zero-knowledge identity claims on Stellar/
 - [x] Implement end-to-end Claim UX using owner cache or proof payload, Privy transaction signing, and balance/inbox refresh
 - [x] Remove browser-side prover token path; keep prover bearer secret server-side
 - [x] Verify backend/frontend `typecheck` and `build` pass cleanly
-- [x] Add passkey/biometric login through Privy's modal, remove custom biometric UI, and add configurable idle auto-lock
+- [x] Add passkey/biometric login through Privy's modal, remove custom biometric UI, and add configurable idle auto-lock that persists across tab closes
 - [x] Add automatic trustlines (USDC on testnet; USDC and USDT on mainnet via the USDT0 asset) with configurable `VITE_AUTO_TRUST_ASSETS` and reserve guidance
 - [x] Add testnet auto-activation ready dialog and mainnet funding dialog with automatic activation polling, address copy, 2 XLM guidance, balance check, and action gating
 - [x] Add QR upload in Send, compact two-card Receive QR/share flow, versioned payment links with instant Send navigation and prefill, refundable callouts for sender and receiver, Claim all fee-recipient preflight, and mobile fixed bottom nav/layout fixes
