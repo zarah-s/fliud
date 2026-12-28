@@ -19,7 +19,7 @@ type QuoteCacheEntry = {
   failures: number;
 };
 
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 2 * 60_000;
 const RETRY_BASE_MS = 8_000;
 const RETRY_MAX_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 4_000;

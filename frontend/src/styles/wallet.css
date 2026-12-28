@@ -1697,6 +1697,26 @@ select:focus-visible {
   font-size: 11px;
 }
 
+.section-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.section-spinner {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
+  border: 1.5px solid var(--line);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
 .section-link {
   padding: 4px 0;
   border: 0;
@@ -6772,7 +6792,9 @@ select:focus-visible {
   .success-spark,
   .action-progress,
   .action-progress-bar,
-  .action-progress-spinner {
+  .action-progress-spinner,
+  .section-spinner,
+  .skeleton-row {
     animation: none;
   }
 

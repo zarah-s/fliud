@@ -2159,7 +2159,7 @@ function buildActivityReceipt(
     lines.push({
       label: isSent ? 'Recipient' : 'Sender',
       value: isSent
-        ? credential?.value ?? `${typeLabel} identity`
+        ? credential?.value ?? 'Not saved on this device'
         : shortAddress(item.funder_address),
       mono: !isSent,
     });
@@ -2879,6 +2879,28 @@ function shortCredentialValue(type: string, value: string) {
   return displayIdentityValue(type, value);
 }
 
+const SENT_CREDENTIAL_HASH_PREFIX = 'hash:';
+const SENT_CREDENTIAL_TX_PREFIX = 'tx:';
+
+function normalizeCredentialLookupKey(value: string | null | undefined) {
+  return (value ?? '').trim().replace(/^0x/i, '').toLowerCase();
+}
+
+function sentCredentialLookupKeys(item: WalletActivity) {
+  const keys = new Set<string>();
+  const addKey = (value: string | null | undefined, prefix = '') => {
+    const trimmed = (value ?? '').trim();
+    if (!trimmed) return;
+    keys.add(`${prefix}${trimmed}`);
+    const normalized = normalizeCredentialLookupKey(trimmed);
+    if (normalized) keys.add(`${prefix}${normalized}`);
+  };
+  addKey(item.reference);
+  addKey(item.identity_hash, SENT_CREDENTIAL_HASH_PREFIX);
+  addKey(item.tx_hash, SENT_CREDENTIAL_TX_PREFIX);
+  return Array.from(keys);
+}
+
 function resolveActivityCredential(
   item: WalletActivity,
   sentCredentials: Record<string, StoredCredential>,
@@ -2887,12 +2909,16 @@ function resolveActivityCredential(
   if (item.kind === 'transfer' && item.counterparty_address) {
     return { type: 'wallet', value: item.counterparty_address };
   }
-  if (item.direction === 'sent' && item.reference) {
-    const sent = sentCredentials[item.reference];
-    if (sent) return sent;
+  if (item.direction === 'sent') {
+    for (const key of sentCredentialLookupKeys(item)) {
+      const sent = sentCredentials[key];
+      if (sent) return sent;
+    }
   }
   if (item.identity_hash) {
-    const linked = linkedIdentityHashes.get(item.identity_hash.trim().toLowerCase());
+    const linked = linkedIdentityHashes.get(
+      normalizeCredentialLookupKey(item.identity_hash),
+    );
     if (linked) return linked;
   }
   return null;
@@ -2994,7 +3020,7 @@ function ActivityDetail({
       : isSent
         ? credential
           ? shortCredentialValue(credential.type, credential.value)
-          : `${identityLabel} identity`
+          : 'Not saved on this device'
         : shortAddress(counterpartyFull);
 
   function runReceiptAction(
@@ -3766,6 +3792,11 @@ export function WalletApp({
   const [totalUsd, setTotalUsd] = useState(0);
   const [hasUnpricedBalances, setHasUnpricedBalances] = useState(false);
   const [priceRetryAfterMs, setPriceRetryAfterMs] = useState<number | null>(null);
+  const [balancesLoading, setBalancesLoading] = useState(false);
+  const [balancesLoaded, setBalancesLoaded] = useState(false);
+  const [pricesPending, setPricesPending] = useState(false);
+  const [balancesError, setBalancesError] = useState('');
+  const [activityLoading, setActivityLoading] = useState(false);
   const [accountExists, setAccountExists] = useState(false);
   const [nativeReserve, setNativeReserve] = useState(FALLBACK_NATIVE_RESERVE);
   const [inbox, setInbox] = useState<InboxDeposit[]>([]);
@@ -3797,6 +3828,10 @@ export function WalletApp({
   const [claimAllTargets, setClaimAllTargets] = useState<InboxDeposit[]>([]);
   const [claimAllPreparing, setClaimAllPreparing] = useState(false);
   const [accountReadyNotice, setAccountReadyNotice] = useState<string | null>(null);
+  const [provisioningStatus, setProvisioningStatus] = useState<{
+    message: string;
+    detail: string;
+  } | null>(null);
   const [fundingNoticeAddress, setFundingNoticeAddress] = useState<string | null>(null);
   const [fundingCheckLoading, setFundingCheckLoading] = useState(false);
   const [fundingCheckMessage, setFundingCheckMessage] = useState('');
@@ -4304,6 +4339,12 @@ export function WalletApp({
     setBalances([]);
     setTotalUsd(0);
     setHasUnpricedBalances(false);
+    setPriceRetryAfterMs(null);
+    setBalancesLoading(false);
+    setBalancesLoaded(false);
+    setPricesPending(false);
+    setBalancesError('');
+    setActivityLoading(false);
     setAccountExists(false);
     setNativeReserve(FALLBACK_NATIVE_RESERVE);
     setInbox([]);
@@ -4331,6 +4372,7 @@ export function WalletApp({
     setClaimAllTargets([]);
     setClaimAllPreparing(false);
     setAccountReadyNotice(null);
+    setProvisioningStatus(null);
     setFundingNoticeAddress(null);
     setFundingCheckLoading(false);
     setFundingCheckMessage('');
@@ -4608,7 +4650,7 @@ export function WalletApp({
 
   useEffect(() => {
     if (config.stellarNetwork !== 'public') return;
-    if (!ready || !authenticated || !profileLoaded || profileLoading) return;
+    if (!ready || !authenticated || !balancesLoaded) return;
     if (!address || accountExists || walletError || creatingWallet) return;
     if (fundingPromptShownFor.current === address) return;
     fundingPromptShownFor.current = address;
@@ -4617,8 +4659,7 @@ export function WalletApp({
   }, [
     ready,
     authenticated,
-    profileLoaded,
-    profileLoading,
+    balancesLoaded,
     address,
     accountExists,
     walletError,
@@ -4634,7 +4675,7 @@ export function WalletApp({
 
   useEffect(() => {
     if (config.stellarNetwork !== 'public') return;
-    if (!ready || !authenticated || !profileLoaded || profileLoading) return;
+    if (!ready || !authenticated || !balancesLoaded) return;
     if (!identityToken || !address || accountExists || walletError || creatingWallet) return;
     let active = true;
     let polling = false;
@@ -4668,8 +4709,7 @@ export function WalletApp({
   }, [
     ready,
     authenticated,
-    profileLoaded,
-    profileLoading,
+    balancesLoaded,
     identityToken,
     address,
     accountExists,
@@ -4836,7 +4876,7 @@ export function WalletApp({
       const match = findSendBalanceByAssetCode(parsed.asset);
       if (match) {
         setSendAssetKey(match.asset);
-      } else if (profileLoaded) {
+      } else if (balancesLoaded) {
         notices.push(
           `Token ${parsed.asset} is not available in your wallet. Choose a token you hold before sending.`,
         );
@@ -4891,7 +4931,7 @@ export function WalletApp({
         return;
       }
     }
-    if (!profileLoaded) return;
+    if (!balancesLoaded) return;
     const missingAsset = pendingPrefillAsset;
     setPendingPrefillAsset(null);
     setPrefillNotice((current) =>
@@ -4904,7 +4944,7 @@ export function WalletApp({
     );
     // Balance shape drives reconciliation; helper reads the same current balances.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPrefillAsset, sendableBalances, profileLoaded]);
+  }, [pendingPrefillAsset, sendableBalances, balancesLoaded]);
 
   useEffect(() => {
     if (!claimAllOpen) return;
@@ -4962,32 +5002,46 @@ export function WalletApp({
     }
     if (!identityToken) return;
     let active = true;
+    const isActive = () => active;
     setProfileLoading(true);
     setProfileLoaded(false);
+    setBalancesLoading(true);
+    setBalancesLoaded(false);
+    setPricesPending(false);
+    setBalancesError('');
+    setActivityLoading(false);
     setMessage('');
-    void getWalletProfile(identityToken)
-      .then(async (nextProfile) => {
-        const [nextBalances, nextActivity, nextFees] = await Promise.all([
-          getWalletBalances(identityToken),
-          getWalletActivity(identityToken),
-          getFeePolicy(identityToken).catch(() => null),
-        ]);
-        if (!active) return;
-        setProfile(nextProfile);
-        applyBalances(nextBalances);
-        applyActivity(nextActivity.activity, nextActivity.synced);
-        if (nextFees) setFeePolicy(nextFees);
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          showError('Could not load wallet', error, 'Wallet service is unavailable.');
-        }
-      })
-      .finally(() => {
+    void (async () => {
+      let nextProfile: WalletProfile;
+      try {
+        nextProfile = await getWalletProfile(identityToken);
+      } catch (error) {
         if (!active) return;
         setProfileLoading(false);
         setProfileLoaded(true);
-      });
+        setBalancesLoading(false);
+        setBalancesLoaded(true);
+        showError('Could not load wallet', error, 'Wallet service is unavailable.');
+        return;
+      }
+      if (!active) return;
+      setProfile(nextProfile);
+      setProfileLoading(false);
+      setProfileLoaded(true);
+      if (!nextProfile.stellarAddress) {
+        setBalancesLoading(false);
+        return;
+      }
+      void loadBalancesStaged(identityToken, isActive);
+      void loadActivityStaged(identityToken, isActive);
+      void getFeePolicy(identityToken)
+        .then((nextFees) => {
+          if (active) setFeePolicy(nextFees);
+        })
+        .catch(() => {
+          // Fee policy is retried when the user needs it.
+        });
+    })();
     return () => {
       active = false;
     };
@@ -5100,15 +5154,36 @@ export function WalletApp({
 
   useEffect(() => {
     let active = true;
-    const entries = linkedIdentities.slice();
+    const entries: Array<{ type: IdentityTypeName; value: string }> = [];
+    const seen = new Set<string>();
+    const addEntry = (type: string, value: string) => {
+      if (!isIdentityTypeName(type)) return;
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      const key = `${type}:${trimmed.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push({ type, value: trimmed });
+    };
+    for (const identity of linkedIdentities) {
+      addEntry(identity.type, identity.value);
+    }
+    for (const beneficiary of beneficiaries) {
+      for (const identity of beneficiary.identities) {
+        addEntry(identity.type, identity.value);
+      }
+    }
+    for (const credential of Object.values(sentCredentials)) {
+      addEntry(credential.type, credential.value);
+    }
     void Promise.all(
       entries.map(async (identity) => {
         try {
-          const hash = await identityHashHex(
-            identity.type as IdentityTypeName,
-            identity.value,
-          );
-          return [hash, { type: identity.type, value: identity.value }] as const;
+          const hash = await identityHashHex(identity.type, identity.value);
+          return [
+            normalizeCredentialLookupKey(hash),
+            { type: identity.type, value: identity.value },
+          ] as const;
         } catch {
           return null;
         }
@@ -5126,7 +5201,7 @@ export function WalletApp({
     };
     // linkedIdentitySignature captures the normalized linked identity set.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedIdentitySignature]);
+  }, [linkedIdentitySignature, beneficiaries, sentCredentials]);
 
   async function refreshUserSafely() {
     try {
@@ -5147,12 +5222,16 @@ export function WalletApp({
     }
   }
 
-  async function getBalancesAfterActivation(token: string, activated: boolean) {
-    let latest = await getWalletBalances(token);
+  async function getBalancesAfterActivation(
+    token: string,
+    activated: boolean,
+    includePrices = true,
+  ) {
+    let latest = await getWalletBalances(token, { includePrices });
     const retries = activated ? 10 : 3;
     for (let attempt = 0; attempt < retries && !latest.accountExists; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      latest = await getWalletBalances(token);
+      latest = await getWalletBalances(token, { includePrices });
     }
     return latest;
   }
@@ -5163,6 +5242,14 @@ export function WalletApp({
     setCreatingWallet(true);
     setWalletError('');
     setMessage('');
+    setBalancesLoading(true);
+    setBalancesLoaded(false);
+    setPricesPending(false);
+    setBalancesError('');
+    setProvisioningStatus({
+      message: 'Creating your wallet…',
+      detail: 'Generating your secure wallet. This only takes a moment.',
+    });
     let createdAddress = '';
     try {
       const { wallet } = await createWallet({ chainType: 'stellar' });
@@ -5175,6 +5262,9 @@ export function WalletApp({
       setWalletError(
         error instanceof Error ? error.message : 'Could not create your wallet.',
       );
+      setProvisioningStatus(null);
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
       creatingWalletRef.current = false;
       setCreatingWallet(false);
       return;
@@ -5184,8 +5274,17 @@ export function WalletApp({
       await refreshUserSafely();
       let activated = false;
       if (config.stellarNetwork === 'testnet') {
+        setProvisioningStatus({
+          message: 'Activating your account…',
+          detail:
+            'Adding 10,000 test XLM to your testnet wallet. This usually takes a few seconds.',
+        });
         activated = await ensureAccountForTransaction(createdAddress).catch(() => false);
       }
+      setProvisioningStatus({
+        message: 'Finishing your wallet setup…',
+        detail: 'Registering your wallet and preparing supported assets.',
+      });
       const token =
         (await getIdentityToken().catch(() => null)) ?? identityToken;
       if (!token) {
@@ -5199,29 +5298,50 @@ export function WalletApp({
       const nextProfile = await getWalletProfile(token).catch(() => null);
       if (nextProfile) setProfile(nextProfile);
       if (activated) {
-        await prepareAutoTrustlines(createdAddress).catch(() => false);
+        void prepareAutoTrustlines(createdAddress).catch(() => false);
       }
-      const [nextBalances, nextActivity, nextFees] =
-        await Promise.all([
-          getBalancesAfterActivation(token, activated),
-          getWalletActivity(token).catch(() => null),
-          getFeePolicy(token).catch(() => null),
-        ]);
+      setProvisioningStatus({
+        message: 'Loading your wallet…',
+        detail: 'Fetching your balances so you can get started.',
+      });
+      const nextBalances = await getBalancesAfterActivation(token, activated, false);
       applyBalances(nextBalances);
-      if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
-      if (nextFees) setFeePolicy(nextFees);
-      inboxCache.current.clear();
-      await loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
+      setPricesPending(nextBalances.hasUnpricedBalances);
       if (activated && config.stellarNetwork === 'testnet') {
         setAccountReadyNotice(createdAddress);
       }
+      if (nextBalances.hasUnpricedBalances) {
+        void getWalletBalances(token)
+          .then((priced) => {
+            applyBalances(priced);
+            setPricesPending(false);
+          })
+          .catch(() => {
+            setPricesPending(false);
+            setPriceRetryAfterMs(5_000);
+          });
+      }
+      void loadActivityStaged(token);
+      void getFeePolicy(token)
+        .then((nextFees) => setFeePolicy(nextFees))
+        .catch(() => {
+          // Fee policy is retried when the user needs it.
+        });
+      inboxCache.current.clear();
+      void loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
     } catch (error) {
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
+      setPricesPending(false);
       showError(
         'Wallet created, but refresh failed',
         error,
         'Your wallet was created, but account details could not be refreshed.',
       );
     } finally {
+      setProvisioningStatus(null);
       creatingWalletRef.current = false;
       setCreatingWallet(false);
     }
@@ -5575,6 +5695,65 @@ export function WalletApp({
       if (requestSeq === inboxRequestSeq.current) {
         setInboxLoading(false);
       }
+    }
+  }
+
+  async function loadBalancesStaged(
+    token: string,
+    isActive: () => boolean = () => true,
+  ) {
+    setBalancesLoading(true);
+    setBalancesLoaded(false);
+    setPricesPending(false);
+    setBalancesError('');
+    let raw: WalletBalances | null = null;
+    try {
+      raw = await getWalletBalances(token, { includePrices: false });
+      if (!isActive()) return;
+      applyBalances(raw);
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
+      setPricesPending(raw.hasUnpricedBalances);
+      if (!raw.hasUnpricedBalances) return;
+    } catch {
+      if (!isActive()) return;
+    }
+    try {
+      const priced = await getWalletBalances(token);
+      if (!isActive()) return;
+      applyBalances(priced);
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
+      setPricesPending(false);
+    } catch (error) {
+      if (!isActive()) return;
+      setBalancesLoading(false);
+      setBalancesLoaded(true);
+      setPricesPending(false);
+      if (raw) {
+        setPriceRetryAfterMs(5_000);
+      } else {
+        setBalancesError(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not load your assets.',
+        );
+      }
+    }
+  }
+
+  async function loadActivityStaged(
+    token: string,
+    isActive: () => boolean = () => true,
+  ) {
+    setActivityLoading(true);
+    try {
+      const next = await getWalletActivity(token);
+      if (isActive()) applyActivity(next.activity, next.synced);
+    } catch {
+      // Keeps cached or optimistic activity visible.
+    } finally {
+      if (isActive()) setActivityLoading(false);
     }
   }
 
@@ -6589,10 +6768,33 @@ export function WalletApp({
         counterparty_address: null,
         tx_hash: result.txHash,
       };
-      setSentCredentials((current) => ({
-        ...current,
-        [referenceHex]: { type: sendIdentityType, value: identityValue },
-      }));
+      const sentCredential: StoredCredential = {
+        type: sendIdentityType,
+        value: identityValue,
+      };
+      let identityHash = '';
+      try {
+        identityHash = await identityHashHex(sendIdentityType, identityValue);
+      } catch {
+        // The reference key still resolves the credential.
+      }
+      setSentCredentials((current) => {
+        const next: Record<string, StoredCredential> = {
+          ...current,
+          [referenceHex]: sentCredential,
+        };
+        if (identityHash) {
+          next[
+            `${SENT_CREDENTIAL_HASH_PREFIX}${normalizeCredentialLookupKey(identityHash)}`
+          ] = sentCredential;
+        }
+        if (result.txHash) {
+          next[
+            `${SENT_CREDENTIAL_TX_PREFIX}${normalizeCredentialLookupKey(result.txHash)}`
+          ] = sentCredential;
+        }
+        return next;
+      });
       setActivity((current) =>
         [optimistic, ...current.filter((item) => item.deposit_id !== optimistic.deposit_id)].sort(
           (a, b) => Number(b.funded_at) - Number(a.funded_at),
@@ -6741,12 +6943,25 @@ export function WalletApp({
     }
     return (
       <StatusScreen
-        message={profileLoaded ? 'Creating your wallet…' : 'Loading your wallet…'}
-        detail={
-          profileLoaded
-            ? 'Your wallet is generated automatically and secured by Privy.'
-            : 'Connecting to your account.'
+        message={
+          provisioningStatus?.message ??
+          (profileLoaded ? 'Creating your wallet…' : 'Loading your wallet…')
         }
+        detail={
+          provisioningStatus?.detail ??
+          (profileLoaded
+            ? 'Your wallet is generated automatically and secured by Privy.'
+            : 'Connecting to your account.')
+        }
+      />
+    );
+  }
+
+  if (creatingWallet && provisioningStatus) {
+    return (
+      <StatusScreen
+        message={provisioningStatus.message}
+        detail={provisioningStatus.detail}
       />
     );
   }
@@ -6776,8 +6991,8 @@ export function WalletApp({
     config.stellarNetwork === 'public' &&
     ready &&
     authenticated &&
-    profileLoaded &&
-    !profileLoading &&
+    balancesLoaded &&
+    !balancesLoading &&
     Boolean(address) &&
     !accountExists &&
     !walletError &&
@@ -7029,7 +7244,13 @@ export function WalletApp({
       : hasUnpricedBalances && totalUsd === 0
         ? 'N/A'
         : `${hasUnpricedBalances ? '~' : ''}${formatUsd(totalUsd)}`;
-  const balanceDisplay = profileLoading && !balances.length ? '...' : totalDisplay;
+  const balanceDisplay = hideBalances
+    ? HIDDEN_AMOUNT
+    : balancesLoading && !balances.length
+      ? '...'
+      : pricesPending && totalUsd === 0
+        ? '...'
+        : totalDisplay;
   const balanceSizeClass =
     balanceDisplay.length > 18
       ? ' is-xlong'
@@ -7562,9 +7783,20 @@ export function WalletApp({
 
               <div className="section-head">
                 <h2>Assets</h2>
+                {balancesLoading && !balances.length ? (
+                  <span className="section-status" role="status" aria-live="polite">
+                    <span className="section-spinner" aria-hidden="true" />
+                    Fetching assets…
+                  </span>
+                ) : pricesPending ? (
+                  <span className="section-status" role="status" aria-live="polite">
+                    <span className="section-spinner" aria-hidden="true" />
+                    Estimating prices…
+                  </span>
+                ) : null}
               </div>
               <div className="list-card">
-                {profileLoading && !balances.length ? (
+                {balancesLoading && !balances.length ? (
                   <>
                     <div className="skeleton-row" />
                     <div className="skeleton-row" />
@@ -7586,13 +7818,32 @@ export function WalletApp({
                         <small>
                           {hideBalances
                             ? HIDDEN_AMOUNT
-                            : balance.valueUsd !== null
-                              ? formatUsd(balance.valueUsd)
-                              : 'N/A'}
+                            : pricesPending
+                              ? '...'
+                              : balance.valueUsd !== null
+                                ? formatUsd(balance.valueUsd)
+                                : 'N/A'}
                         </small>
                       </div>
                     </div>
                   ))
+                ) : balancesError ? (
+                  <div className="empty-state compact">
+                    <span className="empty-icon"><Icon name="wallet" size={20} /></span>
+                    <strong>Could not load assets</strong>
+                    <p>{balancesError}</p>
+                    <div className="empty-actions">
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        disabled={!identityToken}
+                        onClick={() => {
+                          if (identityToken) void loadBalancesStaged(identityToken);
+                        }}
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <div className="empty-state compact">
                     <span className="empty-icon"><Icon name="wallet" size={20} /></span>
@@ -7621,7 +7872,12 @@ export function WalletApp({
                 </button>
               </div>
               <div className="list-card">
-                {activity.length ? (
+                {activityLoading && !activity.length ? (
+                  <>
+                    <div className="skeleton-row" />
+                    <div className="skeleton-row" />
+                  </>
+                ) : activity.length ? (
                   activity.slice(0, 4).map((item) => {
                     const credential = resolveActivityCredential(
                       item,
@@ -7646,7 +7902,10 @@ export function WalletApp({
                           aria-controls={`activity-detail-${item.deposit_id}`}
                         >
                           <span className="activity-avatar">
-                            <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
+                            <ProviderLogo
+                              type={credential?.type ?? activityIdentityType(item) ?? 'wallet'}
+                              size={17}
+                            />
                           </span>
                           <span className="activity-info">
                             <strong
@@ -7863,7 +8122,7 @@ export function WalletApp({
                 </div>
               </div>
 
-              {!activitySynced ? (
+              {!activitySynced && !activityLoading ? (
                 <div className="banner subtle">
                   <span>
                     Transaction sync is being connected. Payments will appear here once the
@@ -7872,7 +8131,13 @@ export function WalletApp({
                 </div>
               ) : null}
 
-              {portfolioFiltered.length ? (
+              {activityLoading && !activity.length ? (
+                <div className="list-card">
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                </div>
+              ) : portfolioFiltered.length ? (
                 <>
                   <div className="activity-days">
                     {portfolioGrouped.map((group) => (
@@ -7914,7 +8179,10 @@ export function WalletApp({
                                 aria-controls={`activity-detail-${item.deposit_id}`}
                               >
                                 <span className="activity-avatar">
-                                  <ProviderLogo type={activityIdentityType(item) ?? 'wallet'} size={17} />
+                                  <ProviderLogo
+                                    type={credential?.type ?? activityIdentityType(item) ?? 'wallet'}
+                                    size={17}
+                                  />
                                 </span>
                                 <span className="activity-info">
                                   <strong
@@ -8984,9 +9252,11 @@ export function WalletApp({
                                   <small>
                                     {hideBalances
                                       ? HIDDEN_AMOUNT
-                                      : balance.valueUsd !== null
-                                        ? formatUsd(balance.valueUsd)
-                                        : 'N/A'}
+                                      : pricesPending
+                                        ? '...'
+                                        : balance.valueUsd !== null
+                                          ? formatUsd(balance.valueUsd)
+                                          : 'N/A'}
                                   </small>
                                 </span>
                               </button>
@@ -9004,7 +9274,9 @@ export function WalletApp({
                     <span>
                       {sendUsdValue !== null
                         ? `≈ ${formatUsd(sendUsdValue)}`
-                        : 'USD value unavailable'}
+                        : pricesPending
+                          ? 'Fetching USD value…'
+                          : 'USD value unavailable'}
                     </span>
                     <span>
                       Available to send:{' '}

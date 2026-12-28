@@ -683,11 +683,63 @@ function formatStroops(stroops: bigint): string {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
+const HORIZON_REQUEST_TIMEOUT_MS = 4_000;
+const HORIZON_REQUEST_ATTEMPTS = 3;
+const HORIZON_RETRY_BASE_MS = 300;
+
+type HorizonJsonResult<T> =
+  | { status: number; ok: true; data: T }
+  | { status: number; ok: false; data: null };
+
+function horizonStatusIsRetryable(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function fetchHorizonJson<T>(path: string): Promise<HorizonJsonResult<T>> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < HORIZON_REQUEST_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(`${config.horizonUrl}${path}`, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(HORIZON_REQUEST_TIMEOUT_MS),
+      });
+      if (response.ok) {
+        return {
+          status: response.status,
+          ok: true,
+          data: (await response.json()) as T,
+        };
+      }
+      if (
+        !horizonStatusIsRetryable(response.status) ||
+        attempt === HORIZON_REQUEST_ATTEMPTS - 1
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        return { status: response.status, ok: false, data: null };
+      }
+      await response.body?.cancel().catch(() => undefined);
+    } catch (error) {
+      lastError = error;
+      if (attempt === HORIZON_REQUEST_ATTEMPTS - 1) {
+        throw error;
+      }
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, HORIZON_RETRY_BASE_MS * (attempt + 1)),
+    );
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Horizon request failed");
+}
+
 app.get(
   "/api/balances",
   authenticate,
   async (req: AuthenticatedRequest, res) => {
     const user = req.privyUser!;
+    const includePrices =
+      req.query.prices !== "0" && req.query.prices !== "false";
     const result = await pool.query(
       "SELECT stellar_address FROM wallet_users WHERE privy_user_id = $1",
       [user.id],
@@ -705,10 +757,27 @@ app.get(
       return;
     }
 
-    const response = await fetch(
-      `${config.horizonUrl}/accounts/${encodeURIComponent(address)}`,
-    );
-    if (response.status === 404) {
+    let accountResponse: HorizonJsonResult<{
+      balances?: Array<Record<string, string>>;
+      subentry_count?: number;
+      num_sponsoring?: number;
+      num_sponsored?: number;
+    }>;
+    try {
+      accountResponse = await fetchHorizonJson(
+        `/accounts/${encodeURIComponent(address)}`,
+      );
+    } catch (error) {
+      console.warn(
+        "balance lookup failed:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+      res.status(503).json({
+        error: "Balance service is temporarily unavailable. Please try again shortly.",
+      });
+      return;
+    }
+    if (accountResponse.status === 404) {
       res.json({
         address,
         accountExists: false,
@@ -719,18 +788,13 @@ app.get(
       });
       return;
     }
-    if (!response.ok) {
+    if (!accountResponse.ok) {
       res
         .status(502)
         .json({ error: "Balance service is temporarily unavailable" });
       return;
     }
-    const account = (await response.json()) as {
-      balances?: Array<Record<string, string>>;
-      subentry_count?: number;
-      num_sponsoring?: number;
-      num_sponsored?: number;
-    };
+    const account = accountResponse.data;
     const reserveEntries = Math.max(
       2,
       2 +
@@ -770,6 +834,33 @@ app.get(
           Number.isFinite(Number(balance.amount)) &&
           Number(balance.amount) > 0,
       );
+
+    if (!includePrices) {
+      const unpriced = parsed.map((balance) => ({
+        asset: balance.asset,
+        code: balance.code,
+        issuer: balance.issuer,
+        name: balance.name,
+        isNative: balance.isNative,
+        amount: balance.amount,
+        priceUsd: null,
+        change24h: null,
+        valueUsd: null,
+      }));
+      res.json({
+        address,
+        accountExists: true,
+        balances: unpriced,
+        nativeReserve,
+        totalUsd: 0,
+        hasUnpricedBalances: unpriced.length > 0,
+        pricing: {
+          stale: false,
+          retryAfterMs: null,
+        },
+      });
+      return;
+    }
 
     const quotes = await getUsdQuotes(
       parsed
@@ -1211,13 +1302,13 @@ async function fetchHorizonTransfers(
   address: string,
 ): Promise<Array<Record<string, unknown>>> {
   try {
-    const response = await fetch(
-      `${config.horizonUrl}/accounts/${encodeURIComponent(address)}/payments?order=desc&limit=100&include_failed=false`,
+    const response = await fetchHorizonJson<{
+      _embedded?: { records?: Array<Record<string, unknown>> };
+    }>(
+      `/accounts/${encodeURIComponent(address)}/payments?order=desc&limit=100&include_failed=false`,
     );
     if (!response.ok) return [];
-    const payload = (await response.json()) as {
-      _embedded?: { records?: Array<Record<string, unknown>> };
-    };
+    const payload = response.data;
     const records = payload._embedded?.records ?? [];
     const transfers: Array<Record<string, unknown>> = [];
     for (const record of records) {

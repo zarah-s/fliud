@@ -16,7 +16,7 @@ function seoPlugin(siteUrl: string): Plugin {
         );
       }
       next = next.replace(/\n?\s*<!-- site-url-only:(?:start|end) -->/g, "");
-      return next.replaceAll("__OG_IMAGE_URL__", `${siteUrl}/og-image.png?v=2`);
+      return next.replaceAll("__OG_IMAGE_URL__", `${siteUrl}/og-image.png?v=3`);
     },
     generateBundle() {
       if (!siteUrl) return;

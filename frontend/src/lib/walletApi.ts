@@ -185,17 +185,36 @@ async function request<T>(
   const method = (init?.method ?? 'GET').toUpperCase();
   let response: Response;
   for (let attempt = 0; ; attempt += 1) {
+    const controller =
+      method === 'GET' && !init?.signal ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), 18_000)
+      : null;
     try {
       response = await fetch(`/api${path}`, {
         ...init,
+        ...(controller ? { signal: controller.signal } : {}),
         headers: {
           'privy-id-token': identityToken,
           ...(init?.body ? { 'content-type': 'application/json' } : {}),
           ...init?.headers,
         },
       });
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (
+        method === 'GET' &&
+        (response.status === 408 ||
+          response.status === 429 ||
+          response.status >= 500) &&
+        attempt < 1
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        continue;
+      }
       break;
     } catch (error) {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
       if (method !== 'GET' || attempt >= 1) throw error;
       await new Promise((resolve) => setTimeout(resolve, 600));
     }
@@ -230,7 +249,14 @@ export const registerWallet = (token: string, address: string) =>
     method: 'POST',
     body: JSON.stringify({ address }),
   });
-export const getWalletBalances = (token: string) => request<WalletBalances>('/balances', token);
+export const getWalletBalances = (
+  token: string,
+  options?: { includePrices?: boolean },
+) =>
+  request<WalletBalances>(
+    `/balances${options?.includePrices === false ? '?prices=0' : ''}`,
+    token,
+  );
 export const getWalletInbox = (
   token: string,
   params?: { filter?: InboxFilter; page?: number; pageSize?: number },
