@@ -24,23 +24,11 @@
         --surface: #ffffff;
         --ink: #0b0b0b;
         --muted: #6b6b68;
-        --muted-2: #8b8b87;
         --line: #e3e3df;
         --line-strong: #cfcfc9;
-        --grid: rgba(11, 11, 11, 0.045);
-        --glow-1: rgba(126, 178, 255, 0.2);
-        --glow-2: rgba(126, 226, 188, 0.17);
-        --halo-core: rgba(255, 255, 255, 0.9);
-        --art-shadow: rgba(12, 12, 16, 0.16);
-        --question: rgba(11, 11, 11, 0.2);
-        --trail: rgba(11, 11, 11, 0.26);
-        --motion: rgba(11, 11, 11, 0.24);
-        --wallet-hi: #43434d;
-        --wallet-mid: #1c1c21;
-        --wallet-lo: #070709;
-        --shoe: #0c0c0f;
-        --snap: #f5f5f2;
-        --rim: rgba(255, 255, 255, 0.26);
+        --grid: rgba(11, 11, 11, 0.04);
+        --glow-1: rgba(126, 178, 255, 0.16);
+        --glow-2: rgba(126, 226, 188, 0.14);
         --sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
         --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
       }
@@ -52,23 +40,11 @@
           --surface: #151515;
           --ink: #f5f5f4;
           --muted: #a1a19e;
-          --muted-2: #858582;
           --line: #272726;
-          --line-strong: #3a3a38;
-          --grid: rgba(255, 255, 255, 0.05);
-          --glow-1: rgba(84, 138, 255, 0.18);
-          --glow-2: rgba(74, 204, 160, 0.13);
-          --halo-core: rgba(64, 70, 98, 0.42);
-          --art-shadow: rgba(0, 0, 0, 0.55);
-          --question: rgba(245, 245, 244, 0.24);
-          --trail: rgba(245, 245, 244, 0.24);
-          --motion: rgba(245, 245, 244, 0.24);
-          --wallet-hi: #5d5d6a;
-          --wallet-mid: #2a2a32;
-          --wallet-lo: #111116;
-          --shoe: #1a1a20;
-          --snap: #f4f4f1;
-          --rim: rgba(255, 255, 255, 0.22);
+          --line-strong: #3c3c3a;
+          --grid: rgba(255, 255, 255, 0.045);
+          --glow-1: rgba(84, 138, 255, 0.13);
+          --glow-2: rgba(74, 204, 160, 0.1);
         }
       }
 
@@ -88,8 +64,8 @@
         color: var(--ink);
         background-color: var(--paper);
         background-image:
-          radial-gradient(900px 640px at 82% 12%, var(--glow-1), transparent 66%),
-          radial-gradient(760px 560px at 10% 92%, var(--glow-2), transparent 70%),
+          radial-gradient(820px 560px at 78% 8%, var(--glow-1), transparent 68%),
+          radial-gradient(680px 520px at 14% 94%, var(--glow-2), transparent 72%),
           linear-gradient(var(--grid) 1px, transparent 1px),
           linear-gradient(90deg, var(--grid) 1px, transparent 1px);
         background-size: auto, auto, 56px 56px, 56px 56px;
@@ -98,42 +74,26 @@
 
       .page {
         width: 100%;
-        max-width: 1220px;
+        max-width: 1120px;
         min-height: 100svh;
         margin: 0 auto;
-        padding: clamp(20px, 3.4vw, 44px) clamp(20px, 5vw, 64px) clamp(18px, 3vw, 32px);
+        padding: clamp(20px, 3.4vw, 40px) clamp(20px, 5vw, 64px) clamp(20px, 3vw, 32px);
         display: flex;
         flex-direction: column;
-      }
-
-      .top {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 16px;
       }
 
       .brand {
         display: inline-flex;
         align-items: center;
         gap: 11px;
+        align-self: flex-start;
         color: var(--ink);
         text-decoration: none;
       }
 
-      .brand-mark {
+      .brand img {
         width: 38px;
         height: 38px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 12px;
-        overflow: hidden;
-      }
-
-      .brand-mark img {
-        width: 100%;
-        height: 100%;
         display: block;
         object-fit: contain;
       }
@@ -145,13 +105,30 @@
       }
 
       .brand-name span {
-        color: var(--muted-2);
+        color: var(--muted);
       }
 
-      .status {
+      .brand:focus-visible,
+      .btn:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 3px;
+      }
+
+      .center {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: clamp(32px, 6vh, 72px) 0;
+      }
+
+      .pill {
         display: inline-flex;
         align-items: center;
         gap: 9px;
+        margin: 0 0 clamp(12px, 2vw, 20px);
         padding: 8px 14px;
         border: 1px solid var(--line);
         border-radius: 999px;
@@ -159,9 +136,10 @@
         font-family: var(--mono);
         font-size: 11px;
         font-weight: 500;
-        letter-spacing: 0.08em;
+        letter-spacing: 0.09em;
         text-transform: uppercase;
         color: var(--muted);
+        animation: rise 520ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
 
       .dot {
@@ -172,73 +150,39 @@
         box-shadow: 0 0 0 4px rgba(48, 164, 108, 0.14);
       }
 
-      .hero {
-        flex: 1;
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 0.92fr);
-        align-items: center;
-        gap: clamp(16px, 3vw, 48px);
-        padding: clamp(18px, 3vh, 40px) 0;
-      }
-
-      .copy {
-        position: relative;
-        z-index: 1;
-        min-width: 0;
-      }
-
-      .eyebrow {
-        display: inline-flex;
-        align-items: center;
-        gap: 10px;
-        margin: 0 0 clamp(8px, 1.6vw, 16px);
-        font-family: var(--mono);
-        font-size: 12px;
-        font-weight: 500;
-        letter-spacing: 0.1em;
-        text-transform: uppercase;
-        color: var(--muted);
-      }
-
       .code {
-        margin: 0 0 clamp(12px, 2vw, 22px);
-        font-size: clamp(108px, 16.5vw, 212px);
+        margin: 0 0 clamp(16px, 2.6vw, 26px);
+        font-size: clamp(112px, 20vw, 196px);
         font-weight: 800;
-        line-height: 0.78;
+        line-height: 0.82;
         letter-spacing: -0.085em;
         background: linear-gradient(
           180deg,
-          var(--ink) 8%,
-          color-mix(in srgb, var(--ink) 42%, transparent) 116%
+          var(--ink) 6%,
+          color-mix(in srgb, var(--ink) 42%, transparent) 118%
         );
         -webkit-background-clip: text;
         background-clip: text;
         color: transparent;
         user-select: none;
-      }
-
-      h1 + h2,
-      .headline {
-        margin: 0 0 12px;
-        font-size: clamp(26px, 3.2vw, 38px);
-        font-weight: 700;
-        line-height: 1.12;
-        letter-spacing: -0.04em;
+        animation: rise 600ms 40ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
 
       .lead {
-        max-width: 450px;
-        margin: 0 0 clamp(24px, 3.4vw, 36px);
+        max-width: 340px;
+        margin: 0 0 clamp(24px, 3.4vw, 34px);
         font-size: clamp(15px, 1.4vw, 17px);
-        line-height: 1.65;
+        line-height: 1.6;
         color: var(--muted);
+        animation: rise 600ms 90ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
 
       .actions {
         display: flex;
         flex-wrap: wrap;
-        align-items: center;
+        justify-content: center;
         gap: 12px;
+        animation: rise 600ms 140ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
 
       .btn {
@@ -248,8 +192,8 @@
         gap: 10px;
         min-height: 52px;
         padding: 0 24px;
-        border-radius: 999px;
         border: 1px solid transparent;
+        border-radius: 999px;
         font-family: var(--sans);
         font-size: 15px;
         font-weight: 600;
@@ -277,17 +221,10 @@
         transform: translateY(0);
       }
 
-      .btn:focus-visible,
-      .brand:focus-visible,
-      .quick a:focus-visible {
-        outline: 2px solid var(--ink);
-        outline-offset: 3px;
-      }
-
       .btn-primary {
         background: var(--ink);
         color: var(--paper);
-        box-shadow: 0 10px 24px rgba(11, 11, 11, 0.16);
+        box-shadow: 0 10px 24px rgba(11, 11, 11, 0.14);
       }
 
       .btn-primary:hover {
@@ -312,628 +249,99 @@
         transform: translateX(-3px);
       }
 
-      .art {
-        position: relative;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        min-width: 0;
-      }
-
-      .art::before {
-        content: '';
-        position: absolute;
-        inset: 3% 0 5%;
-        border-radius: 50%;
-        background: radial-gradient(circle at 48% 42%, var(--halo-core), transparent 68%);
-        filter: blur(10px);
-        pointer-events: none;
-      }
-
-      .art svg {
-        position: relative;
-        width: 100%;
-        max-width: 560px;
-        height: auto;
-        overflow: visible;
-        animation: float 6s ease-in-out infinite;
-      }
-
-      .mascot {
-        transform-origin: 320px 320px;
-      }
-
-      .art-shadow {
-        fill: var(--art-shadow);
-      }
-
-      .shoe {
-        fill: var(--shoe);
-      }
-
-      .body-rim {
-        stroke: var(--rim);
-        stroke-width: 2.5;
-      }
-
-      .snap {
-        fill: var(--snap);
-      }
-
-      .question {
-        fill: var(--question);
-        font-family: var(--sans);
-        font-weight: 800;
-      }
-
-      .plane-trail {
-        stroke: var(--trail);
-      }
-
-      .plane {
-        transform-box: fill-box;
-        transform-origin: center;
-        animation: drift 5.5s ease-in-out infinite;
-      }
-
-      .coin {
-        transform-box: fill-box;
-        transform-origin: center;
-        animation: bob 4.8s ease-in-out infinite;
-      }
-
-      .coin-blue {
-        animation-delay: -1.8s;
-        animation-duration: 5.6s;
-      }
-
-      .float-slow {
-        animation: bob 6.5s ease-in-out infinite;
-      }
-
-      .motion {
-        stroke: var(--motion);
-        fill: none;
-        stroke-width: 4;
-        stroke-linecap: round;
-      }
-
-      .bottom {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 14px 24px;
-        padding-top: clamp(14px, 2.4vw, 24px);
+      .foot {
+        margin: 0;
+        padding-top: clamp(14px, 2.2vw, 22px);
         border-top: 1px solid var(--line);
-      }
-
-      .quick {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-      }
-
-      .quick a {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        padding: 9px 14px;
-        border: 1px solid var(--line);
-        border-radius: 999px;
-        background: color-mix(in srgb, var(--surface) 82%, transparent);
-        color: var(--ink);
-        font-size: 13px;
-        font-weight: 600;
-        text-decoration: none;
-        transition:
-          border-color 160ms ease,
-          transform 160ms ease;
-      }
-
-      .quick a:hover {
-        border-color: var(--line-strong);
-        transform: translateY(-1px);
-      }
-
-      .fine {
+        text-align: center;
         font-size: 12.5px;
         color: var(--muted);
+        animation: rise 600ms 200ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
 
-      @keyframes float {
-        0%,
-        100% {
+      @keyframes rise {
+        from {
+          opacity: 0;
+          transform: translateY(8px);
+        }
+        to {
+          opacity: 1;
           transform: translateY(0);
-        }
-        50% {
-          transform: translateY(-7px);
-        }
-      }
-
-      @keyframes bob {
-        0%,
-        100% {
-          transform: translateY(0) rotate(0deg);
-        }
-        50% {
-          transform: translateY(-10px) rotate(2deg);
-        }
-      }
-
-      @keyframes drift {
-        0%,
-        100% {
-          transform: translate(0, 0) rotate(0deg);
-        }
-        50% {
-          transform: translate(6px, -7px) rotate(3deg);
-        }
-      }
-
-      @media (max-width: 900px) {
-        .hero {
-          grid-template-columns: minmax(0, 1fr);
-          gap: 10px;
-          padding-top: 10px;
-        }
-
-        .art {
-          order: -1;
-          max-width: 340px;
-          width: 100%;
-          margin: 0 auto -12px;
-        }
-
-        .code {
-          font-size: clamp(104px, 27vw, 168px);
-        }
-
-        .bottom {
-          flex-direction: column;
-          align-items: flex-start;
         }
       }
 
       @media (max-width: 520px) {
-        .status {
-          display: none;
-        }
-
-        .art {
-          max-width: 280px;
-        }
-
         .actions {
-          align-items: stretch;
+          width: 100%;
+          max-width: 320px;
+          flex-direction: column;
         }
 
         .btn {
-          flex: 1 1 180px;
+          width: 100%;
         }
       }
 
       @media (prefers-reduced-motion: reduce) {
-        .art svg,
-        .coin,
-        .plane,
-        .float-slow {
+        .pill,
+        .code,
+        .lead,
+        .actions,
+        .foot {
           animation: none;
         }
 
         .btn,
-        .quick a {
+        .btn svg {
           transition: none;
         }
       }
     </style>
   </head>
   <body>
-    <main class="page">
-      <header class="top">
-        <a class="brand" href="/" aria-label="Fliud home">
-          <span class="brand-mark">
-            <img src="/fliud-logo.png?v=2" alt="" width="38" height="38" />
-          </span>
-          <span class="brand-name">fliud<span>.</span></span>
-        </a>
-        <span class="status"><span class="dot"></span>Page not found</span>
-      </header>
+    <div class="page">
+      <a class="brand" href="/" aria-label="Fliud home">
+        <img src="/fliud-logo.png?v=2" alt="" width="38" height="38" />
+        <span class="brand-name">fliud<span>.</span></span>
+      </a>
 
-      <section class="hero">
-        <div class="copy">
-          <p class="eyebrow"><span class="dot"></span>Error 404</p>
-          <h1 class="code">404</h1>
-          <h2 class="headline">This page wandered off.</h2>
-          <p class="lead">
-            The link may be broken, or the page packed up and left. Your wallet
-            is right where you left it.
-          </p>
-          <div class="actions">
-            <a class="btn btn-primary" href="/">
-              Back to Fliud
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path
-                  d="M2.5 8h10M8.5 4l4 4-4 4"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </a>
-            <button class="btn btn-secondary" type="button" id="go-back">
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path
-                  d="M13.5 8h-10M7.5 4l-4 4 4 4"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              Go back
-            </button>
-          </div>
+      <main class="center">
+        <span class="pill"><span class="dot"></span>Page not found</span>
+        <h1 class="code">404</h1>
+        <p class="lead">
+          This page doesn't exist, or it moved somewhere else. Your wallet is
+          right where you left it.
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="/">
+            Back to Fliud
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2.5 8h10M8.5 4l4 4-4 4"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </a>
+          <button class="btn btn-secondary" type="button" id="go-back">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M13.5 8h-10M7.5 4l-4 4 4 4"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            Go back
+          </button>
         </div>
+      </main>
 
-        <div class="art" aria-hidden="true">
-          <svg viewBox="0 0 640 640" role="presentation">
-            <defs>
-              <linearGradient id="bodyGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" style="stop-color: var(--wallet-hi)" />
-                <stop offset="0.5" style="stop-color: var(--wallet-mid)" />
-                <stop offset="1" style="stop-color: var(--wallet-lo)" />
-              </linearGradient>
-              <linearGradient id="limbGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" style="stop-color: var(--wallet-mid)" />
-                <stop offset="1" style="stop-color: var(--wallet-lo)" />
-              </linearGradient>
-              <linearGradient id="paperGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#fffef9" />
-                <stop offset="0.55" stop-color="#f6f1e4" />
-                <stop offset="1" stop-color="#e4dbc5" />
-              </linearGradient>
-              <linearGradient id="mintGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#d9fbea" />
-                <stop offset="0.45" stop-color="#8fe0be" />
-                <stop offset="1" stop-color="#4bb68c" />
-              </linearGradient>
-              <linearGradient id="blueGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#dcebff" />
-                <stop offset="0.45" stop-color="#9dc4fb" />
-                <stop offset="1" stop-color="#5b93eb" />
-              </linearGradient>
-              <linearGradient id="planeGradient" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#ffffff" />
-                <stop offset="1" stop-color="#d9d9d2" />
-              </linearGradient>
-              <filter id="softBlur" x="-50%" y="-50%" width="200%" height="200%">
-                <feGaussianBlur stdDeviation="12" />
-              </filter>
-              <filter id="mapShadow" x="-40%" y="-40%" width="180%" height="200%">
-                <feDropShadow
-                  dx="0"
-                  dy="14"
-                  stdDeviation="12"
-                  flood-color="#0b0b0b"
-                  flood-opacity="0.18"
-                />
-              </filter>
-            </defs>
-
-            <ellipse
-              class="art-shadow"
-              cx="322"
-              cy="502"
-              rx="158"
-              ry="24"
-              filter="url(#softBlur)"
-            />
-
-            <path
-              class="plane-trail"
-              d="M 356 202 C 384 128, 436 84, 486 104"
-              fill="none"
-              stroke-width="4"
-              stroke-linecap="round"
-              stroke-dasharray="2 12"
-            />
-            <g transform="translate(492 108) rotate(-8)">
-              <g class="plane">
-                <path d="M 0 0 L 76 16 L 18 40 L 26 20 Z" fill="url(#planeGradient)" stroke="#c9c9c1" stroke-width="1.5" stroke-linejoin="round" />
-                <path d="M 26 20 L 76 16 L 34 27 L 18 40 Z" fill="#c7c7c0" opacity="0.78" />
-                <path d="M 0 0 L 26 20" stroke="#ffffff" stroke-width="2" opacity="0.9" />
-              </g>
-            </g>
-
-            <g class="float-slow">
-              <text class="question" x="140" y="186" font-size="60" transform="rotate(-12 140 186)">?</text>
-              <text class="question" x="520" y="246" font-size="38" transform="rotate(10 520 246)">?</text>
-            </g>
-
-            <g transform="translate(128 282) rotate(-16)">
-              <g class="coin coin-mint">
-                <circle cx="4" cy="6" r="40" fill="#3d9e79" opacity="0.85" />
-                <circle cx="0" cy="0" r="40" fill="url(#mintGradient)" />
-                <circle
-                  cx="0"
-                  cy="0"
-                  r="30"
-                  fill="none"
-                  stroke="#ffffff"
-                  stroke-opacity="0.55"
-                  stroke-width="4"
-                />
-                <path
-                  d="M -22 -13 A 26 26 0 0 1 -4 -25"
-                  fill="none"
-                  stroke="#ffffff"
-                  stroke-opacity="0.85"
-                  stroke-width="6"
-                  stroke-linecap="round"
-                />
-                <circle cx="0" cy="0" r="10" fill="#ffffff" fill-opacity="0.26" />
-              </g>
-            </g>
-
-            <g transform="translate(516 356) rotate(12)">
-              <g class="coin coin-blue">
-                <circle cx="-3" cy="5" r="31" fill="#3e72c7" opacity="0.85" />
-                <circle cx="0" cy="0" r="31" fill="url(#blueGradient)" />
-                <circle
-                  cx="0"
-                  cy="0"
-                  r="23"
-                  fill="none"
-                  stroke="#ffffff"
-                  stroke-opacity="0.55"
-                  stroke-width="3.5"
-                />
-                <path
-                  d="M -17 -9 A 20 20 0 0 1 -3 -19"
-                  fill="none"
-                  stroke="#ffffff"
-                  stroke-opacity="0.85"
-                  stroke-width="5"
-                  stroke-linecap="round"
-                />
-                <circle cx="0" cy="0" r="7" fill="#ffffff" fill-opacity="0.26" />
-              </g>
-            </g>
-
-            <path
-              class="plane-trail"
-              d="M 92 348 l 0 14 M 85 355 l 14 0"
-              fill="none"
-              stroke-width="3.5"
-              stroke-linecap="round"
-            />
-            <path
-              class="plane-trail"
-              d="M 552 292 l 0 10 M 547 297 l 10 0"
-              fill="none"
-              stroke-width="3"
-              stroke-linecap="round"
-            />
-
-            <g class="mascot" transform="translate(320 310)">
-              <path
-                d="M -40 78 L -40 142"
-                fill="none"
-                stroke="url(#limbGradient)"
-                stroke-width="28"
-                stroke-linecap="round"
-              />
-              <rect class="shoe" x="-72" y="138" width="64" height="30" rx="15" />
-              <path
-                d="M 38 80 L 82 108"
-                fill="none"
-                stroke="url(#limbGradient)"
-                stroke-width="28"
-                stroke-linecap="round"
-              />
-              <rect
-                class="shoe"
-                x="70"
-                y="92"
-                width="58"
-                height="30"
-                rx="15"
-                transform="rotate(14 70 92)"
-              />
-              <path
-                d="M -61 150 h 34"
-                stroke="#ffffff"
-                stroke-opacity="0.13"
-                stroke-width="4"
-                stroke-linecap="round"
-              />
-              <path
-                d="M 84 100 h 28"
-                stroke="#ffffff"
-                stroke-opacity="0.13"
-                stroke-width="4"
-                stroke-linecap="round"
-                transform="rotate(14 70 92)"
-              />
-
-              <g transform="rotate(-3 0 0)">
-                <rect
-                  x="-106"
-                  y="-126"
-                  width="212"
-                  height="212"
-                  rx="66"
-                  fill="url(#bodyGradient)"
-                />
-                <rect
-                  class="body-rim"
-                  x="-104.5"
-                  y="-124.5"
-                  width="209"
-                  height="209"
-                  rx="64.5"
-                  fill="none"
-                />
-                <path
-                  d="M -84 -54 Q -78 -94 -44 -108"
-                  fill="none"
-                  stroke="#ffffff"
-                  stroke-opacity="0.2"
-                  stroke-width="7"
-                  stroke-linecap="round"
-                />
-                <rect
-                  x="74"
-                  y="-18"
-                  width="46"
-                  height="52"
-                  rx="24"
-                  fill="url(#limbGradient)"
-                />
-                <circle class="snap" cx="97" cy="8" r="11" />
-                <circle cx="97" cy="8" r="5" fill="#8fe0be" />
-
-                <ellipse cx="-38" cy="-46" rx="25" ry="29" fill="#fafaf7" />
-                <ellipse cx="38" cy="-46" rx="25" ry="29" fill="#fafaf7" />
-                <circle cx="-47" cy="-55" r="11.5" fill="#111114" />
-                <circle cx="48" cy="-37" r="11.5" fill="#111114" />
-                <circle cx="-50" cy="-59" r="3.8" fill="#ffffff" />
-                <circle cx="45" cy="-41" r="3.8" fill="#ffffff" />
-                <path
-                  d="M -63 -86 Q -44 -99 -19 -90"
-                  fill="none"
-                  stroke="#e9e9e5"
-                  stroke-width="5.5"
-                  stroke-linecap="round"
-                  opacity="0.9"
-                />
-                <path
-                  d="M 21 -82 Q 40 -86 56 -79"
-                  fill="none"
-                  stroke="#e9e9e5"
-                  stroke-width="5.5"
-                  stroke-linecap="round"
-                  opacity="0.62"
-                />
-                <ellipse cx="2" cy="-3" rx="9.5" ry="11.5" fill="#f2f2ef" />
-                <ellipse cx="2" cy="0" rx="5" ry="6" fill="#1c1c20" />
-                <ellipse cx="-70" cy="-12" rx="10" ry="6" fill="#ffffff" opacity="0.08" />
-                <ellipse cx="70" cy="-12" rx="10" ry="6" fill="#ffffff" opacity="0.08" />
-              </g>
-
-              <g
-                class="map"
-                filter="url(#mapShadow)"
-                transform="translate(-118 100) rotate(-10)"
-              >
-                <rect
-                  x="-102"
-                  y="-68"
-                  width="204"
-                  height="136"
-                  rx="12"
-                  fill="url(#paperGradient)"
-                />
-                <path d="M -34 -68 V 68 M 34 -68 V 68" stroke="#d8cfba" stroke-width="2.5" />
-                <path
-                  d="M -102 0 H 102"
-                  stroke="#d8cfba"
-                  stroke-width="2"
-                  opacity="0.5"
-                />
-                <path
-                  d="M 52 -44 C 70 -48 84 -34 78 -18 C 72 -4 52 -6 46 -20 C 42 -30 44 -40 52 -44 Z"
-                  fill="#bcd8f7"
-                  opacity="0.9"
-                />
-                <path
-                  d="M -84 42 C -62 26 -48 38 -30 20 C -14 4 -20 -14 -4 -24 C 10 -34 20 -22 30 -30"
-                  fill="none"
-                  stroke="#c7bda6"
-                  stroke-width="4"
-                  stroke-dasharray="3 9"
-                  stroke-linecap="round"
-                />
-                <path
-                  d="M -78 -38 L -54 -38 L -46 -50 M -86 12 L -66 2 L -50 14"
-                  fill="none"
-                  stroke="#d5ccb7"
-                  stroke-width="3.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  opacity="0.85"
-                />
-                <g
-                  transform="translate(34 -28)"
-                  stroke="#e2776c"
-                  stroke-width="5.5"
-                  stroke-linecap="round"
-                >
-                  <path d="M -9 -9 L 9 9 M 9 -9 L -9 9" />
-                </g>
-                <g transform="translate(74 46)" opacity="0.85">
-                  <circle r="14" fill="none" stroke="#bfb5a0" stroke-width="2.5" />
-                  <path d="M 0 -9 L 4 0 L 0 9 L -4 0 Z" fill="#9b917d" />
-                </g>
-                <path
-                  d="M -36 -68 V 68"
-                  stroke="#ffffff"
-                  stroke-opacity="0.65"
-                  stroke-width="1.5"
-                />
-              </g>
-
-              <path
-                d="M -92 -18 C -128 0 -152 22 -142 58"
-                fill="none"
-                stroke="url(#limbGradient)"
-                stroke-width="26"
-                stroke-linecap="round"
-              />
-              <circle cx="-140" cy="64" r="19" fill="url(#limbGradient)" />
-              <path
-                d="M -150 56 Q -142 50 -132 56"
-                fill="none"
-                stroke="#ffffff"
-                stroke-opacity="0.16"
-                stroke-width="4"
-                stroke-linecap="round"
-              />
-
-              <path
-                d="M 98 -28 C 140 -44 142 -92 116 -116"
-                fill="none"
-                stroke="url(#limbGradient)"
-                stroke-width="26"
-                stroke-linecap="round"
-              />
-              <circle cx="100" cy="-128" r="19" fill="url(#limbGradient)" />
-              <path
-                d="M 90 -140 Q 98 -145 108 -141"
-                fill="none"
-                stroke="#ffffff"
-                stroke-opacity="0.16"
-                stroke-width="4"
-                stroke-linecap="round"
-              />
-              <path class="motion" d="M 132 -152 Q 144 -140 140 -124" />
-              <path class="motion" d="M 76 -160 Q 88 -168 102 -168" />
-            </g>
-          </svg>
-        </div>
-      </section>
-
-      <footer class="bottom">
-        <nav class="quick" aria-label="Quick links">
-          <a href="/?open=send">Send a payment</a>
-          <a href="/?open=receive">Receive</a>
-          <a href="/?open=inbox">Open inbox</a>
-        </nav>
-        <span class="fine">Payments by email, phone, social handle, or wallet.</span>
-      </footer>
-    </main>
+      <p class="foot">Payments by email, phone, social handle, or wallet.</p>
+    </div>
 
     <script>
       document.getElementById('go-back').addEventListener('click', function () {
