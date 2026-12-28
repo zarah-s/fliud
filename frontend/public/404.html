@@ -3,8 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f4f4f3" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f5f4" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <meta name="color-scheme" content="light dark" />
     <meta name="robots" content="noindex" />
     <title>Page not found · Fliud</title>
@@ -20,15 +20,29 @@
     <style>
       :root {
         color-scheme: light;
-        --paper: #f4f4f3;
+        --paper: #f5f5f4;
         --surface: #ffffff;
-        --ink: #0b0b0b;
-        --muted: #6b6b68;
-        --line: #e3e3df;
-        --line-strong: #cfcfc9;
-        --grid: rgba(11, 11, 11, 0.04);
-        --glow-1: rgba(126, 178, 255, 0.16);
-        --glow-2: rgba(126, 226, 188, 0.14);
+        --ink: #111111;
+        --muted: #6c6c69;
+        --line: #e5e5e1;
+        --line-strong: #d1d1cc;
+        --halo: rgba(255, 255, 255, 0.9);
+        --dot: #1a1a1a;
+        --code-top: #121212;
+        --code-mid: #3b3b39;
+        --code-bottom: #6f6f6c;
+        --code-edge: rgba(255, 255, 255, 0.65);
+        --code-shadow: rgba(0, 0, 0, 0.16);
+        --pill-shadow: 0 8px 22px rgba(0, 0, 0, 0.04);
+        --btn-primary-bg: #111111;
+        --btn-primary-fg: #f8f8f6;
+        --btn-primary-border: transparent;
+        --btn-primary-hover: #2a2a28;
+        --btn-primary-shadow: 0 14px 28px rgba(0, 0, 0, 0.14);
+        --btn-secondary-bg: rgba(255, 255, 255, 0.86);
+        --btn-secondary-fg: #111111;
+        --btn-secondary-border: #e0e0dc;
+        --btn-secondary-shadow: 0 10px 24px rgba(0, 0, 0, 0.04);
         --sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
         --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
       }
@@ -36,15 +50,29 @@
       @media (prefers-color-scheme: dark) {
         :root {
           color-scheme: dark;
-          --paper: #0b0b0b;
-          --surface: #151515;
-          --ink: #f5f5f4;
-          --muted: #a1a19e;
-          --line: #272726;
-          --line-strong: #3c3c3a;
-          --grid: rgba(255, 255, 255, 0.045);
-          --glow-1: rgba(84, 138, 255, 0.13);
-          --glow-2: rgba(74, 204, 160, 0.1);
+          --paper: #000000;
+          --surface: #0a0a0a;
+          --ink: #cfcfcb;
+          --muted: #80807c;
+          --line: #1b1b1a;
+          --line-strong: #2f2f2d;
+          --halo: rgba(255, 255, 255, 0.04);
+          --dot: #666663;
+          --code-top: #4c4c49;
+          --code-mid: #232322;
+          --code-bottom: #0b0b0a;
+          --code-edge: rgba(255, 255, 255, 0.055);
+          --code-shadow: rgba(0, 0, 0, 0.95);
+          --pill-shadow: 0 10px 26px rgba(255, 255, 255, 0.02);
+          --btn-primary-bg: #141413;
+          --btn-primary-fg: #e2e2de;
+          --btn-primary-border: #292927;
+          --btn-primary-hover: #1f1f1e;
+          --btn-primary-shadow: 0 16px 34px rgba(255, 255, 255, 0.05);
+          --btn-secondary-bg: #080808;
+          --btn-secondary-fg: #b9b9b5;
+          --btn-secondary-border: #1e1e1d;
+          --btn-secondary-shadow: 0 12px 28px rgba(255, 255, 255, 0.025);
         }
       }
 
@@ -63,12 +91,7 @@
         font-family: var(--sans);
         color: var(--ink);
         background-color: var(--paper);
-        background-image:
-          radial-gradient(820px 560px at 78% 8%, var(--glow-1), transparent 68%),
-          radial-gradient(680px 520px at 14% 94%, var(--glow-2), transparent 72%),
-          linear-gradient(var(--grid) 1px, transparent 1px),
-          linear-gradient(90deg, var(--grid) 1px, transparent 1px);
-        background-size: auto, auto, 56px 56px, 56px 56px;
+        background-image: radial-gradient(760px 520px at 50% 42%, var(--halo), transparent 72%);
         -webkit-font-smoothing: antialiased;
       }
 
@@ -133,6 +156,7 @@
         border: 1px solid var(--line);
         border-radius: 999px;
         background: var(--surface);
+        box-shadow: var(--pill-shadow);
         font-family: var(--mono);
         font-size: 11px;
         font-weight: 500;
@@ -146,8 +170,8 @@
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: #30a46c;
-        box-shadow: 0 0 0 4px rgba(48, 164, 108, 0.14);
+        background: var(--dot);
+        box-shadow: 0 0 0 4px color-mix(in srgb, var(--dot) 14%, transparent);
       }
 
       .code {
@@ -158,12 +182,15 @@
         letter-spacing: -0.085em;
         background: linear-gradient(
           180deg,
-          var(--ink) 6%,
-          color-mix(in srgb, var(--ink) 42%, transparent) 118%
+          var(--code-top) 0%,
+          var(--code-mid) 55%,
+          var(--code-bottom) 100%
         );
         -webkit-background-clip: text;
         background-clip: text;
         color: transparent;
+        filter: drop-shadow(0 1px 0 var(--code-edge))
+          drop-shadow(0 24px 38px var(--code-shadow));
         user-select: none;
         animation: rise 600ms 40ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
       }
@@ -222,13 +249,14 @@
       }
 
       .btn-primary {
-        background: var(--ink);
-        color: var(--paper);
-        box-shadow: 0 10px 24px rgba(11, 11, 11, 0.14);
+        background: var(--btn-primary-bg);
+        border-color: var(--btn-primary-border);
+        color: var(--btn-primary-fg);
+        box-shadow: var(--btn-primary-shadow);
       }
 
       .btn-primary:hover {
-        background: color-mix(in srgb, var(--ink) 88%, var(--paper));
+        background: var(--btn-primary-hover);
       }
 
       .btn-primary:hover svg {
@@ -236,9 +264,10 @@
       }
 
       .btn-secondary {
-        background: var(--surface);
-        border-color: var(--line);
-        color: var(--ink);
+        background: var(--btn-secondary-bg);
+        border-color: var(--btn-secondary-border);
+        color: var(--btn-secondary-fg);
+        box-shadow: var(--btn-secondary-shadow);
       }
 
       .btn-secondary:hover {
