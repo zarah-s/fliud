@@ -1636,6 +1636,46 @@ function formatUsd(value: number) {
   }).format(value);
 }
 
+function mergeBalancesWithPreviousPrices(
+  raw: WalletBalances,
+  previous: WalletBalance[],
+): WalletBalances {
+  const previousByAsset = new Map(
+    previous.map((balance) => [balance.asset, balance]),
+  );
+  let hasUnpricedBalances = false;
+  let totalUsd = 0;
+  const balances = raw.balances.map((balance) => {
+    const prior = previousByAsset.get(balance.asset);
+    if (!prior || prior.priceUsd === null) {
+      if (balance.valueUsd === null) hasUnpricedBalances = true;
+      else totalUsd += balance.valueUsd;
+      return balance;
+    }
+    const numericAmount = Number(balance.amount);
+    const valueUsd =
+      prior.amount === balance.amount && prior.valueUsd !== null
+        ? prior.valueUsd
+        : Number.isFinite(numericAmount)
+          ? Math.round(numericAmount * prior.priceUsd * 1e8) / 1e8
+          : null;
+    if (valueUsd === null) hasUnpricedBalances = true;
+    else totalUsd += valueUsd;
+    return {
+      ...balance,
+      priceUsd: prior.priceUsd,
+      change24h: prior.change24h,
+      valueUsd,
+    };
+  });
+  return {
+    ...raw,
+    balances,
+    totalUsd: Math.round(totalUsd * 1e8) / 1e8,
+    hasUnpricedBalances,
+  };
+}
+
 function assetSymbol(deposit: { token_symbol: string | null; token_address: string }) {
   const symbol = deposit.token_symbol?.trim();
   if (
@@ -4010,6 +4050,7 @@ export function WalletApp({
     new Map<string, { response: WalletInbox; fetchedAt: number }>(),
   );
   const inboxRef = useRef<InboxDeposit[]>([]);
+  const balancesRef = useRef<WalletBalance[]>([]);
   const inboxRequestSeq = useRef(0);
   const inboxFilterRef = useRef<InboxFilter>('unclaimed');
   const inboxPageRef = useRef(1);
@@ -4089,6 +4130,7 @@ export function WalletApp({
   const selectedSendSymbol = selectedSendBalance?.code ?? 'XLM';
 
   function applyBalances(next: WalletBalances) {
+    balancesRef.current = next.balances;
     setBalances(next.balances);
     setTotalUsd(next.totalUsd);
     setHasUnpricedBalances(next.hasUnpricedBalances);
@@ -4357,6 +4399,7 @@ export function WalletApp({
     for (const timer of activityPollTimers.current) window.clearTimeout(timer);
     activityPollTimers.current = [];
     setProfile(null);
+    balancesRef.current = [];
     setBalances([]);
     setTotalUsd(0);
     setHasUnpricedBalances(false);
@@ -5029,7 +5072,7 @@ export function WalletApp({
     setProfileLoaded(false);
     setBalancesLoading(true);
     setBalancesLoaded(false);
-    setPricesPending(false);
+    setPricesPending(balancesRef.current.length > 0);
     setBalancesError('');
     setActivityLoading(false);
     setMessage('');
@@ -5043,6 +5086,7 @@ export function WalletApp({
         setProfileLoaded(true);
         setBalancesLoading(false);
         setBalancesLoaded(true);
+        setPricesPending(false);
         showError('Could not load wallet', error, 'Wallet service is unavailable.');
         return;
       }
@@ -5052,6 +5096,7 @@ export function WalletApp({
       setProfileLoaded(true);
       if (!nextProfile.stellarAddress) {
         setBalancesLoading(false);
+        setPricesPending(false);
         return;
       }
       void loadBalancesStaged(identityToken, isActive);
@@ -5091,7 +5136,10 @@ export function WalletApp({
     const cached = readWalletCache(address, config.stellarNetwork);
     if (!cached) return;
     if (!balances.length && !inbox.length && !activity.length) {
-      if (cached.balances) applyBalances(cached.balances);
+      if (cached.balances) {
+        applyBalances(cached.balances);
+        if (cached.balances.balances.length) setPricesPending(true);
+      }
       if (cached.inbox) {
         const filter = cached.inboxFilter ?? 'unclaimed';
         const page = cached.inbox.pagination.page;
@@ -5726,13 +5774,13 @@ export function WalletApp({
   ) {
     setBalancesLoading(true);
     setBalancesLoaded(false);
-    setPricesPending(false);
+    setPricesPending(balancesRef.current.length > 0);
     setBalancesError('');
     let raw: WalletBalances | null = null;
     try {
       raw = await getWalletBalances(token, { includePrices: false });
       if (!isActive()) return;
-      applyBalances(raw);
+      applyBalances(mergeBalancesWithPreviousPrices(raw, balancesRef.current));
       setBalancesLoading(false);
       setBalancesLoaded(true);
       setPricesPending(raw.hasUnpricedBalances);
@@ -7280,9 +7328,7 @@ export function WalletApp({
     ? HIDDEN_AMOUNT
     : balancesLoading && !balances.length
       ? '...'
-      : pricesPending && totalUsd === 0
-        ? '...'
-        : totalDisplay;
+      : totalDisplay;
   const balanceSizeClass =
     balanceDisplay.length > 18
       ? ' is-xlong'
@@ -7850,11 +7896,9 @@ export function WalletApp({
                         <small>
                           {hideBalances
                             ? HIDDEN_AMOUNT
-                            : pricesPending
-                              ? '...'
-                              : balance.valueUsd !== null
-                                ? formatUsd(balance.valueUsd)
-                                : 'N/A'}
+                            : balance.valueUsd !== null
+                              ? formatUsd(balance.valueUsd)
+                              : 'N/A'}
                         </small>
                       </div>
                     </div>
@@ -9284,11 +9328,9 @@ export function WalletApp({
                                   <small>
                                     {hideBalances
                                       ? HIDDEN_AMOUNT
-                                      : pricesPending
-                                        ? '...'
-                                        : balance.valueUsd !== null
-                                          ? formatUsd(balance.valueUsd)
-                                          : 'N/A'}
+                                      : balance.valueUsd !== null
+                                        ? formatUsd(balance.valueUsd)
+                                        : 'N/A'}
                                   </small>
                                 </span>
                               </button>
