@@ -1,4 +1,4 @@
-const CACHE = "fliud-shell-v5";
+const CACHE = "fliud-shell-v6";
 const SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -38,18 +38,35 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
 
   const isAppShell = request.mode === "navigate";
-  const isStaticAsset =
-    url.pathname.startsWith("/assets/") || SHELL_PATHS.has(url.pathname);
+  const isHashedAsset = url.pathname.startsWith("/assets/");
+  const isStaticAsset = isHashedAsset || SHELL_PATHS.has(url.pathname);
   if (!isAppShell && !isStaticAsset) return;
 
+  if (isHashedAsset) {
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            void caches.open(CACHE).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        });
+      }),
+    );
+    return;
+  }
+
   event.respondWith(
-    fetch(request)
+    fetch(request, isAppShell ? { cache: "no-store" } : undefined)
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
           void caches.open(CACHE).then((cache) => cache.put(request, copy));
+          return response;
         }
-        return response;
+        return caches.match(request).then((cached) => cached || response);
       })
       .catch(async () => {
         const cached = await caches.match(request);

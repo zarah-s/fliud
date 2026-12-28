@@ -2213,6 +2213,9 @@ function formatUserError(error: unknown, fallback: string): string {
   if (/^request failed$/i.test(raw)) {
     return 'Something went wrong on our side. Please try again.';
   }
+  if (/^Privy session is invalid or expired$/i.test(raw)) {
+    return 'Your sign-in session expired. Refresh the page to continue.';
+  }
   if (/^Proof generation failed$/i.test(raw)) {
     return 'The claim proof could not be generated right now. Please try again shortly.';
   }
@@ -4006,6 +4009,7 @@ export function WalletApp({
   const inboxCache = useRef(
     new Map<string, { response: WalletInbox; fetchedAt: number }>(),
   );
+  const inboxRef = useRef<InboxDeposit[]>([]);
   const inboxRequestSeq = useRef(0);
   const inboxFilterRef = useRef<InboxFilter>('unclaimed');
   const inboxPageRef = useRef(1);
@@ -4031,6 +4035,7 @@ export function WalletApp({
   const dialogReceiptFlight = useSingleFlight();
   inboxFilterRef.current = inboxFilter;
   inboxPageRef.current = inboxPage;
+  inboxRef.current = inbox;
   privyModalOpenRef.current = privyModalOpen;
   authenticatedRef.current = authenticated;
   const identityToken = hookIdentityToken ?? fallbackIdentityToken;
@@ -4093,31 +4098,43 @@ export function WalletApp({
   }
 
   function applyInbox(next: WalletInbox) {
-    setInbox((current) => {
-      const previous = new Map(current.map((deposit) => [deposit.deposit_id, deposit]));
-      return next.deposits.map((deposit) => {
-        const prior = previous.get(deposit.deposit_id);
-        if (
-          prior &&
-          prior.status === 'claimed' &&
-          deposit.consumed &&
-          deposit.status === 'funded'
-        ) {
-          return { ...deposit, status: 'claimed' };
-        }
-        if (
-          prior &&
-          prior.status === 'refunded' &&
-          deposit.consumed &&
-          deposit.status === 'funded'
-        ) {
-          return { ...deposit, status: 'refunded' };
-        }
-        return deposit;
-      });
+    const previous = new Map(
+      inboxRef.current.map((deposit) => [deposit.deposit_id, deposit]),
+    );
+    let optimisticUnclaimed = 0;
+    let optimisticWindowEnded = 0;
+    const merged = next.deposits.map((deposit) => {
+      const prior = previous.get(deposit.deposit_id);
+      if (!prior) return deposit;
+      const priorSettled =
+        prior.status === 'claimed' || prior.status === 'refunded';
+      if (!priorSettled) return deposit;
+      if (deposit.status === 'funded' && !deposit.consumed) {
+        optimisticUnclaimed += 1;
+        if (depositWindowEnded(prior)) optimisticWindowEnded += 1;
+        return {
+          ...deposit,
+          consumed: true,
+          status: prior.status,
+          claimable: false,
+        };
+      }
+      if (deposit.consumed && deposit.status === 'funded') {
+        return { ...deposit, status: prior.status };
+      }
+      return deposit;
     });
+    inboxRef.current = merged;
+    setInbox(merged);
     setInboxSynced(next.synced);
-    setInboxCounts(next.counts);
+    setInboxCounts({
+      ...next.counts,
+      unclaimed: Math.max(0, next.counts.unclaimed - optimisticUnclaimed),
+      windowEnded: Math.max(
+        0,
+        next.counts.windowEnded - optimisticWindowEnded,
+      ),
+    });
     setInboxPagination(next.pagination);
   }
 
@@ -4141,11 +4158,15 @@ export function WalletApp({
           prior &&
           prior.direction === 'received' &&
           prior.status === 'claimed' &&
-          item.consumed &&
           item.status === 'funded' &&
           item.kind !== 'claim'
         ) {
-          return { ...item, status: 'claimed' };
+          return {
+            ...item,
+            consumed: true,
+            status: 'claimed',
+            claimable: false,
+          };
         }
         if (
           prior &&
@@ -4195,13 +4216,13 @@ export function WalletApp({
       unclaimed: Math.max(0, current.unclaimed - deposits.length),
       windowEnded: Math.max(0, current.windowEnded - expiredCount),
     }));
-    setInbox((current) =>
-      current.map((deposit) =>
-        claimedIds.has(deposit.deposit_id)
-          ? { ...deposit, consumed: true, status: 'claimed', claimable: false }
-          : deposit,
-      ),
+    const claimedInbox = inboxRef.current.map((deposit) =>
+      claimedIds.has(deposit.deposit_id)
+        ? { ...deposit, consumed: true, status: 'claimed', claimable: false }
+        : deposit,
     );
+    inboxRef.current = claimedInbox;
+    setInbox(claimedInbox);
     setActivity((current) => {
       const updated = current.map((item) =>
         claimedIds.has(item.deposit_id)
@@ -4230,13 +4251,13 @@ export function WalletApp({
 
   function applyOptimisticRefund(depositId: string, txHash: string) {
     inboxCache.current.clear();
-    setInbox((current) =>
-      current.map((deposit) =>
-        deposit.deposit_id === depositId
-          ? { ...deposit, consumed: true, status: 'refunded', claimable: false }
-          : deposit,
-      ),
+    const refundedInbox = inboxRef.current.map((deposit) =>
+      deposit.deposit_id === depositId
+        ? { ...deposit, consumed: true, status: 'refunded', claimable: false }
+        : deposit,
     );
+    inboxRef.current = refundedInbox;
+    setInbox(refundedInbox);
     setActivity((current) =>
       current.map((item) =>
         item.deposit_id === depositId
@@ -4348,6 +4369,7 @@ export function WalletApp({
     setAccountExists(false);
     setNativeReserve(FALLBACK_NATIVE_RESERVE);
     setInbox([]);
+    inboxRef.current = [];
     setInboxSynced(false);
     setInboxCounts({ all: 0, unclaimed: 0, windowEnded: 0 });
     setInboxPagination({
@@ -5760,33 +5782,43 @@ export function WalletApp({
   async function refreshWallet(token: string) {
     const filter = inboxFilterRef.current;
     const page = inboxPageRef.current;
-    const [nextBalances, nextActivity, nextFees] = await Promise.all([
-      getWalletBalances(token),
-      getWalletActivity(token),
-      getFeePolicy(token).catch(() => null),
-    ]);
-    applyBalances(nextBalances);
-    applyActivity(nextActivity.activity, nextActivity.synced);
-    if (nextFees) setFeePolicy(nextFees);
-    await loadInboxPage(token, filter, page, { force: true });
+    void getWalletBalances(token)
+      .then((nextBalances) => applyBalances(nextBalances))
+      .catch(() => undefined);
+    void getWalletActivity(token)
+      .then((nextActivity) =>
+        applyActivity(nextActivity.activity, nextActivity.synced),
+      )
+      .catch(() => undefined);
+    void getFeePolicy(token)
+      .then((nextFees) => setFeePolicy(nextFees))
+      .catch(() => undefined);
+    void loadInboxPage(token, filter, page, { force: true }).catch(
+      () => undefined,
+    );
   }
 
   async function syncAccountState(tokenOverride?: string | null) {
     const token = tokenOverride ?? identityToken;
     if (!token) return;
-    const [nextProfile, nextBalances, nextActivity, nextFees] =
-      await Promise.all([
-        getWalletProfile(token).catch(() => null),
-        getWalletBalances(token).catch(() => null),
-        getWalletActivity(token).catch(() => null),
-        getFeePolicy(token).catch(() => null),
-      ]);
-    if (nextProfile) setProfile(nextProfile);
-    if (nextBalances) applyBalances(nextBalances);
-    if (nextActivity) applyActivity(nextActivity.activity, nextActivity.synced);
-    if (nextFees) setFeePolicy(nextFees);
+    void getWalletProfile(token)
+      .then((nextProfile) => setProfile(nextProfile))
+      .catch(() => undefined);
+    void getWalletBalances(token)
+      .then((nextBalances) => applyBalances(nextBalances))
+      .catch(() => undefined);
+    void getWalletActivity(token)
+      .then((nextActivity) =>
+        applyActivity(nextActivity.activity, nextActivity.synced),
+      )
+      .catch(() => undefined);
+    void getFeePolicy(token)
+      .then((nextFees) => setFeePolicy(nextFees))
+      .catch(() => undefined);
     inboxCache.current.clear();
-    await loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
+    void loadInboxPage(token, inboxFilterRef.current, 1, { force: true }).catch(
+      () => undefined,
+    );
   }
 
   function confirmUnlinkIdentity() {

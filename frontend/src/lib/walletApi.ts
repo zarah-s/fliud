@@ -1,3 +1,5 @@
+import { getIdentityToken } from '@privy-io/react-auth';
+
 export type LinkedIdentityView = { type: string; value: string };
 
 export type WalletProfile = {
@@ -183,24 +185,37 @@ async function request<T>(
   init?: RequestInit,
 ): Promise<T> {
   const method = (init?.method ?? 'GET').toUpperCase();
+  let activeToken = identityToken;
+  let authRetried = false;
+  let attempt = 0;
   let response: Response;
-  for (let attempt = 0; ; attempt += 1) {
+  for (;;) {
     const controller =
       method === 'GET' && !init?.signal ? new AbortController() : null;
     const timeoutId = controller
-      ? window.setTimeout(() => controller.abort(), 18_000)
+      ? window.setTimeout(() => controller.abort(), 24_000)
       : null;
     try {
       response = await fetch(`/api${path}`, {
         ...init,
         ...(controller ? { signal: controller.signal } : {}),
         headers: {
-          'privy-id-token': identityToken,
+          'privy-id-token': activeToken,
           ...(init?.body ? { 'content-type': 'application/json' } : {}),
           ...init?.headers,
         },
       });
       if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (response.status === 401 && !authRetried) {
+        authRetried = true;
+        await response.body?.cancel().catch(() => undefined);
+        const freshToken = await getIdentityToken().catch(() => null);
+        if (freshToken && freshToken !== activeToken) {
+          activeToken = freshToken;
+          attempt = 0;
+          continue;
+        }
+      }
       if (
         method === 'GET' &&
         (response.status === 408 ||
@@ -210,6 +225,7 @@ async function request<T>(
       ) {
         await response.body?.cancel().catch(() => undefined);
         await new Promise((resolve) => setTimeout(resolve, 600));
+        attempt += 1;
         continue;
       }
       break;
@@ -217,6 +233,7 @@ async function request<T>(
       if (timeoutId !== null) window.clearTimeout(timeoutId);
       if (method !== 'GET' || attempt >= 1) throw error;
       await new Promise((resolve) => setTimeout(resolve, 600));
+      attempt += 1;
     }
   }
   const text = await response.text().catch(() => '');

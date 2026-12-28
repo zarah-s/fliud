@@ -11,6 +11,9 @@ import {
 } from "@stellar/stellar-sdk";
 import { config } from "./config.js";
 
+const RPC_REQUEST_TIMEOUT_MS = 8_000;
+rpc.AxiosClient.defaults.timeout = RPC_REQUEST_TIMEOUT_MS;
+
 export const server = new rpc.Server(config.rpcUrl, {
   allowHttp: config.rpcUrl.startsWith("http://"),
 });

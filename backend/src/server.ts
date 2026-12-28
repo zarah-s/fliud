@@ -86,6 +86,11 @@ function userContext(user: PrivyUser): {
   return { accounts, identities, address };
 }
 
+function privyTokenFailureIsInvalid(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /expired|invalid|unable to parse/i.test(message);
+}
+
 async function authenticate(
   req: AuthenticatedRequest,
   res: Response,
@@ -101,7 +106,14 @@ async function authenticate(
       .users()
       .get({ id_token: idToken })) as PrivyUser;
     next();
-  } catch {
+  } catch (error) {
+    if (!privyTokenFailureIsInvalid(error)) {
+      console.warn("Privy token verification is temporarily unavailable");
+      res.status(503).json({
+        error: "Sign-in verification is temporarily unavailable. Please try again.",
+      });
+      return;
+    }
     res.status(401).json({ error: "Privy session is invalid or expired" });
   }
 }
@@ -695,9 +707,13 @@ function horizonStatusIsRetryable(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
-async function fetchHorizonJson<T>(path: string): Promise<HorizonJsonResult<T>> {
+async function fetchHorizonJson<T>(
+  path: string,
+  options: { attempts?: number } = {},
+): Promise<HorizonJsonResult<T>> {
+  const attempts = Math.max(1, options.attempts ?? HORIZON_REQUEST_ATTEMPTS);
   let lastError: unknown;
-  for (let attempt = 0; attempt < HORIZON_REQUEST_ATTEMPTS; attempt += 1) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       const response = await fetch(`${config.horizonUrl}${path}`, {
         headers: { accept: "application/json" },
@@ -712,7 +728,7 @@ async function fetchHorizonJson<T>(path: string): Promise<HorizonJsonResult<T>> 
       }
       if (
         !horizonStatusIsRetryable(response.status) ||
-        attempt === HORIZON_REQUEST_ATTEMPTS - 1
+        attempt === attempts - 1
       ) {
         await response.body?.cancel().catch(() => undefined);
         return { status: response.status, ok: false, data: null };
@@ -720,7 +736,7 @@ async function fetchHorizonJson<T>(path: string): Promise<HorizonJsonResult<T>> 
       await response.body?.cancel().catch(() => undefined);
     } catch (error) {
       lastError = error;
-      if (attempt === HORIZON_REQUEST_ATTEMPTS - 1) {
+      if (attempt === attempts - 1) {
         throw error;
       }
     }
@@ -957,6 +973,8 @@ function serializeDeposit(
   const amount = BigInt(String(row.amount ?? "0"));
   const feeBps = Number(row.fee_bps ?? 0);
   const fee = feeFor(amount, feeBps);
+  const consumed = Boolean(row.consumed);
+  const status = String(row.status ?? (consumed ? "settled" : "funded"));
   return {
     deposit_id: String(row.deposit_id),
     identity_hash: String(row.identity_hash ?? "").trim(),
@@ -974,52 +992,10 @@ function serializeDeposit(
     net_amount: (amount - fee).toString(),
     funded_at: String(row.funded_at ?? "0"),
     refund_window: String(row.refund_window ?? "0"),
-    consumed: Boolean(row.consumed),
-    status: String(row.status ?? (row.consumed ? "settled" : "funded")),
-    claimable: Boolean(row.claimable),
+    consumed,
+    status,
+    claimable: !consumed && status === "funded" && row.claimable !== false,
   };
-}
-
-async function reconcileDeposits(
-  rows: Array<Record<string, unknown>>,
-): Promise<void> {
-  const queue = rows.filter((row) => !row.consumed);
-  const worker = async () => {
-    for (;;) {
-      const row = queue.shift();
-      if (!row) return;
-      try {
-        const deposit = await readDeposit(BigInt(String(row.deposit_id)));
-        if (deposit.consumed) {
-          row.consumed = true;
-          row.claimable = false;
-          await pool.query(
-            `UPDATE indexed_deposits
-                SET consumed = true, updated_at = now()
-              WHERE deposit_id = $1 AND consumed = false`,
-            [String(row.deposit_id)],
-          );
-        } else {
-          row.claimable = true;
-        }
-      } catch (error) {
-        row.claimable = false;
-        if (error instanceof NotFoundError) {
-          row.consumed = true;
-          await pool.query(
-            `UPDATE indexed_deposits
-                SET consumed = true, updated_at = now()
-              WHERE deposit_id = $1 AND consumed = false`,
-            [String(row.deposit_id)],
-          );
-        }
-      }
-    }
-  };
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  for (const row of rows) {
-    if (row.consumed) row.claimable = false;
-  }
 }
 
 type InboxFilter = "all" | "unclaimed" | "window-ended";
@@ -1112,7 +1088,6 @@ async function serializeInboxRows(
       ...row,
       token_symbol: token?.symbol ?? null,
       token_decimals: token?.decimals ?? null,
-      claimable: Boolean(row.claimable) && !row.consumed,
     });
   });
 }
@@ -1220,7 +1195,6 @@ app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
     return result.rows as Array<Record<string, unknown>>;
   };
   let rows = await loadRows(currentPage);
-  await reconcileDeposits(rows);
 
   const finalCounts = await readInboxCounts(user.id);
   const finalTotal = totalFor(finalCounts);
@@ -1228,15 +1202,10 @@ app.get("/api/inbox", authenticate, async (req: AuthenticatedRequest, res) => {
   if (finalPageCount < currentPage) {
     currentPage = finalPageCount;
     rows = await loadRows(currentPage);
-    await reconcileDeposits(rows);
-    counts = await readInboxCounts(user.id);
-    total = totalFor(counts);
-    pageCount = Math.max(1, Math.ceil(total / pageSize));
-  } else {
-    counts = finalCounts;
-    total = finalTotal;
-    pageCount = finalPageCount;
   }
+  counts = finalCounts;
+  total = finalTotal;
+  pageCount = finalPageCount;
 
   const deposits = await serializeInboxRows(rows);
   warmInboxProofs(deposits, identities, address, user.id, idToken);
@@ -1279,7 +1248,6 @@ app.get(
       [user.id],
     );
     const rows = result.rows as Array<Record<string, unknown>>;
-    await reconcileDeposits(rows);
     const deposits = (await serializeInboxRows(rows)).filter(
       (deposit) => !deposit.consumed && deposit.claimable,
     );
@@ -1306,6 +1274,7 @@ async function fetchHorizonTransfers(
       _embedded?: { records?: Array<Record<string, unknown>> };
     }>(
       `/accounts/${encodeURIComponent(address)}/payments?order=desc&limit=100&include_failed=false`,
+      { attempts: 1 },
     );
     if (!response.ok) return [];
     const payload = response.data;
@@ -1459,7 +1428,6 @@ app.get("/api/activity", authenticate, async (req: AuthenticatedRequest, res) =>
     [user.id, address],
   );
   const rows = result.rows as Array<Record<string, unknown>>;
-  await reconcileDeposits(rows.filter((row) => !row.consumed));
 
   const tokens = Array.from(
     new Set(rows.map((row) => String(row.token_address ?? ""))),
@@ -1485,10 +1453,7 @@ app.get("/api/activity", authenticate, async (req: AuthenticatedRequest, res) =>
       ...row,
       token_symbol: token?.symbol ?? null,
       token_decimals: token?.decimals ?? null,
-      claimable:
-        direction === "received" &&
-        Boolean(row.claimable) &&
-        !row.consumed,
+      claimable: direction === "received" && !row.consumed,
     });
     const reference = String(row.reference ?? "").trim();
     const fundTxHash =

@@ -17,17 +17,21 @@ type QuoteCacheEntry = {
   fetchedAt: number;
   stale: boolean;
   failures: number;
+  cooldownMs: number;
+};
+
+type QuoteRequestResult = {
+  data: Record<string, unknown> | null;
+  retryAfterMs: number | null;
 };
 
 const CACHE_TTL_MS = 2 * 60_000;
 const RETRY_BASE_MS = 8_000;
 const RETRY_MAX_MS = 60_000;
-const REQUEST_TIMEOUT_MS = 4_000;
+const RETRY_AFTER_MAX_MS = 5 * 60_000;
+const REQUEST_TIMEOUT_MS = 8_000;
 const quoteCache = new Map<string, QuoteCacheEntry>();
-const inFlightRequests = new Map<
-  string,
-  Promise<Record<string, unknown> | null>
->();
+const inFlightRequests = new Map<string, Promise<QuoteRequestResult>>();
 
 function retryDelayMs(failures: number): number {
   return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
@@ -88,22 +92,48 @@ export function usdPriceKey(
   }
 }
 
-function requestQuoteMap(
-  url: string,
-): Promise<Record<string, unknown> | null> {
+function parseRetryAfterMs(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, RETRY_AFTER_MAX_MS);
+  }
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) {
+    return Math.min(Math.max(0, date - Date.now()), RETRY_AFTER_MAX_MS);
+  }
+  return null;
+}
+
+function requestQuoteMap(url: string): Promise<QuoteRequestResult> {
   const existing = inFlightRequests.get(url);
   if (existing) return existing;
-  const request = (async () => {
+  const request = (async (): Promise<QuoteRequestResult> => {
     try {
       const response = await fetch(url, {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-      if (!response.ok) return null;
+      if (!response.ok) {
+        const retryAfterMs =
+          response.status === 429 || response.status === 503
+            ? parseRetryAfterMs(response.headers.get("retry-after"))
+            : null;
+        console.warn(`CoinGecko quote request failed (${response.status})`);
+        await response.body?.cancel().catch(() => undefined);
+        return { data: null, retryAfterMs };
+      }
       const body: unknown = await response.json();
-      return isRecord(body) ? body : null;
-    } catch {
-      return null;
+      return {
+        data: isRecord(body) ? body : null,
+        retryAfterMs: null,
+      };
+    } catch (error) {
+      console.warn(
+        "CoinGecko quote request failed:",
+        error instanceof Error ? error.name : "unknown error",
+      );
+      return { data: null, retryAfterMs: null };
     }
   })().finally(() => {
     inFlightRequests.delete(url);
@@ -118,7 +148,7 @@ function cachedResolution(
 ): UsdQuoteResolution | null {
   const elapsed = now - entry.fetchedAt;
   if (entry.failures > 0) {
-    const cooldown = retryDelayMs(entry.failures);
+    const cooldown = Math.max(retryDelayMs(entry.failures), entry.cooldownMs);
     if (elapsed >= cooldown) return null;
     return {
       quote: entry.quote,
@@ -156,18 +186,21 @@ export async function getUsdQuotes(
     .filter((key) => key.startsWith("contract:"))
     .map((key) => key.slice(9));
 
-  const [simplePrices, tokenPrices] = await Promise.all([
+  const emptyResult: QuoteRequestResult = { data: null, retryAfterMs: null };
+  const [simpleResult, tokenResult] = await Promise.all([
     ids.length
       ? requestQuoteMap(
           `${config.coingeckoApiUrl}/simple/price?ids=${encodeURIComponent(ids.join(","))}&vs_currencies=usd&include_24hr_change=true`,
         )
-      : Promise.resolve(null),
+      : Promise.resolve(emptyResult),
     contracts.length
       ? requestQuoteMap(
           `${config.coingeckoApiUrl}/simple/token_price/stellar?contract_addresses=${encodeURIComponent(contracts.join(","))}&vs_currencies=usd&include_24hr_change=true`,
         )
-      : Promise.resolve(null),
+      : Promise.resolve(emptyResult),
   ]);
+  const simplePrices = simpleResult.data;
+  const tokenPrices = tokenResult.data;
 
   const tokenQuotes = new Map<string, UsdQuote | null>();
   if (tokenPrices) {
@@ -180,9 +213,10 @@ export async function getUsdQuotes(
   for (const key of missing) {
     const previous = quoteCache.get(key);
     const previousQuote = previous?.quote ?? null;
-    const providerErrored = key.startsWith("id:")
-      ? !simplePrices
-      : !tokenPrices;
+    const providerResult = key.startsWith("id:")
+      ? simpleResult
+      : tokenResult;
+    const providerErrored = providerResult.data === null;
     let fresh: UsdQuote | null = null;
     if (key.startsWith("id:")) {
       fresh = simplePrices ? parseQuote(simplePrices[key.slice(3)]) : null;
@@ -196,6 +230,7 @@ export async function getUsdQuotes(
         fetchedAt: completedAt,
         stale: false,
         failures: 0,
+        cooldownMs: 0,
       };
       quoteCache.set(key, entry);
       result.set(key, { quote: fresh, stale: false, retryAfterMs: null });
@@ -204,17 +239,22 @@ export async function getUsdQuotes(
 
     if (providerErrored) {
       const failures = (previous?.failures ?? 0) + 1;
+      const cooldownMs = Math.max(
+        retryDelayMs(failures),
+        providerResult.retryAfterMs ?? 0,
+      );
       const entry: QuoteCacheEntry = {
         quote: previousQuote,
         fetchedAt: completedAt,
         stale: previousQuote !== null,
         failures,
+        cooldownMs,
       };
       quoteCache.set(key, entry);
       result.set(key, {
         quote: previousQuote,
         stale: entry.stale,
-        retryAfterMs: retryDelayMs(failures),
+        retryAfterMs: cooldownMs,
       });
       continue;
     }
@@ -224,6 +264,7 @@ export async function getUsdQuotes(
       fetchedAt: completedAt,
       stale: previousQuote !== null,
       failures: 0,
+      cooldownMs: 0,
     };
     quoteCache.set(key, entry);
     result.set(key, {
