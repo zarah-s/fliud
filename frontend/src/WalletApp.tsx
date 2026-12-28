@@ -142,6 +142,8 @@ const DEFAULT_IDLE_LOCK_MINUTES = 10;
 const IDLE_LOCK_MINUTES_STORAGE_KEY = 'fliud-idle-lock-minutes';
 const LAST_ACTIVITY_STORAGE_KEY = 'fliud-last-activity-at-v1';
 const SECTION_STORAGE_KEY = 'fliud-active-section-v1';
+const SOCIAL_LINK_PROMPT_STORAGE_KEY = 'fliud-social-link-prompt-v1';
+const SOCIAL_LINK_PROMPT_DELAY_MS = 3200;
 const IDLE_LOCK_OPTIONS = [1, 5, 10, 15, 30, 60] as const;
 const PORTFOLIO_PAGE_SIZE = 8;
 const INBOX_PAGE_SIZE = 6;
@@ -221,6 +223,22 @@ function clearStoredSection() {
     sessionStorage.removeItem(SECTION_STORAGE_KEY);
   } catch {
     // Ignore storage failures.
+  }
+}
+
+function readSocialLinkPromptSeen() {
+  try {
+    return localStorage.getItem(SOCIAL_LINK_PROMPT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeSocialLinkPromptSeen() {
+  try {
+    localStorage.setItem(SOCIAL_LINK_PROMPT_STORAGE_KEY, '1');
+  } catch {
+    // The in-memory guard still prevents repeats for this session.
   }
 }
 
@@ -1768,6 +1786,52 @@ function assetSubtitle(balance: WalletBalance) {
   return balance.issuer
     ? `${balance.name} · ${shortAddress(balance.issuer)}`
     : balance.name;
+}
+
+const ASSET_NAMES: Record<string, string> = {
+  XLM: 'Lumens',
+  USDC: 'USD Coin',
+  USDT: 'Tether USD',
+  USDT0: 'Tether USD',
+};
+
+function withDefaultAssetBalances(balances: WalletBalance[]): WalletBalance[] {
+  const present = new Set(balances.map((balance) => balance.asset));
+  const defaults: WalletBalance[] = [];
+  if (!present.has('XLM')) {
+    defaults.push({
+      asset: 'XLM',
+      code: 'XLM',
+      issuer: null,
+      name: ASSET_NAMES.XLM,
+      isNative: true,
+      amount: '0',
+      priceUsd: null,
+      change24h: null,
+      valueUsd: 0,
+    });
+  }
+  for (const asset of config.autoTrustAssets) {
+    const assetKey = `${asset.code}:${asset.issuer}`;
+    if (present.has(assetKey)) continue;
+    defaults.push({
+      asset: assetKey,
+      code: asset.code,
+      issuer: asset.issuer,
+      name: ASSET_NAMES[asset.code.toUpperCase()] ?? asset.code,
+      isNative: false,
+      amount: '0',
+      priceUsd: null,
+      change24h: null,
+      valueUsd: 0,
+    });
+  }
+  return [...balances, ...defaults];
+}
+
+function isZeroBalance(balance: WalletBalance) {
+  const amount = Number(balance.amount);
+  return !Number.isFinite(amount) || amount <= 0;
 }
 
 function GoogleBrandLogo({ size = 14 }: { size?: number }) {
@@ -3461,7 +3525,7 @@ function ActivityDetail({
             disabled={refundingId !== null || activationRequired}
             title={
               activationRequired
-                ? 'Activate your wallet with a small XLM balance first.'
+                ? 'Finish activating your wallet first.'
                 : undefined
             }
             onClick={() => onRefund(item)}
@@ -4178,6 +4242,9 @@ export function WalletApp({
   const [claimAllTargets, setClaimAllTargets] = useState<InboxDeposit[]>([]);
   const [claimAllPreparing, setClaimAllPreparing] = useState(false);
   const [accountReadyNotice, setAccountReadyNotice] = useState<string | null>(null);
+  const [pendingAccountReadyNotice, setPendingAccountReadyNotice] = useState<string | null>(null);
+  const [socialLinkPromptOpen, setSocialLinkPromptOpen] = useState(false);
+  const [modalLayerOpen, setModalLayerOpen] = useState(false);
   const [provisioningStatus, setProvisioningStatus] = useState<{
     message: string;
     detail: string;
@@ -4364,6 +4431,9 @@ export function WalletApp({
   const trustlinesAttemptedFor = useRef<string | null>(null);
   const trustlineSync = useRef<{ address: string; promise: Promise<boolean> } | null>(null);
   const fundingPromptShownFor = useRef<string | null>(null);
+  const socialLinkPromptSeenRef = useRef(readSocialLinkPromptSeen());
+  const socialLinkPromptTimerRef = useRef<number | null>(null);
+  const provisionRunRef = useRef(0);
   const inboxCache = useRef(
     new Map<string, { response: WalletInbox; fetchedAt: number }>(),
   );
@@ -4445,7 +4515,7 @@ export function WalletApp({
     sendableBalances.find((balance) => balance.isNative) ??
     sendableBalances[0] ??
     null;
-  const selectedSendSymbol = selectedSendBalance?.code ?? 'XLM';
+  const selectedSendSymbol = qrAssetLabel(selectedSendBalance?.code ?? 'XLM');
 
   function applyPricingMeta(pricing: WalletBalances['pricing']) {
     if (!pricing) {
@@ -4746,8 +4816,17 @@ export function WalletApp({
     setSendHoldProgress(0);
   }
 
+  function clearSocialLinkPromptTimer() {
+    if (socialLinkPromptTimerRef.current !== null) {
+      window.clearTimeout(socialLinkPromptTimerRef.current);
+      socialLinkPromptTimerRef.current = null;
+    }
+  }
+
   function resetWalletState() {
     cancelSendHold();
+    provisionRunRef.current += 1;
+    creatingWalletRef.current = false;
     linkCleanupRef.current?.();
     if (linkCheckTimer.current !== null) {
       window.clearTimeout(linkCheckTimer.current);
@@ -4807,6 +4886,10 @@ export function WalletApp({
     setClaimAllTargets([]);
     setClaimAllPreparing(false);
     setAccountReadyNotice(null);
+    setPendingAccountReadyNotice(null);
+    setModalLayerOpen(false);
+    clearSocialLinkPromptTimer();
+    setSocialLinkPromptOpen(false);
     setProvisioningStatus(null);
     setFundingNoticeAddress(null);
     setFundingCheckLoading(false);
@@ -4948,6 +5031,9 @@ export function WalletApp({
       linkCleanupRef.current?.();
       if (linkCheckTimer.current !== null) window.clearTimeout(linkCheckTimer.current);
       if (loginResetTimer.current !== null) window.clearTimeout(loginResetTimer.current);
+      if (socialLinkPromptTimerRef.current !== null) {
+        window.clearTimeout(socialLinkPromptTimerRef.current);
+      }
     },
     [],
   );
@@ -5145,6 +5231,103 @@ export function WalletApp({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [accountReadyNotice]);
+
+  const socialPromptEligible =
+    ready &&
+    authenticated &&
+    sessionCheckComplete &&
+    Boolean(address) &&
+    !signingOut &&
+    !idleLocked &&
+    !socialLinkPromptOpen &&
+    !socialLinkPromptSeenRef.current;
+  const socialPromptBlocked =
+    privyModalOpen ||
+    modalLayerOpen ||
+    Boolean(
+      accountReadyNotice ||
+        pendingAccountReadyNotice ||
+        sendSuccess ||
+        actionSuccess ||
+        errorDialog ||
+        pendingUnlink ||
+        fundingNoticeAddress ||
+        claimAllOpen ||
+        claimAllPreparing ||
+        sending ||
+        claimingId !== null ||
+        refundingId !== null ||
+        unlinkingKey ||
+        linkingType ||
+        loginStarting,
+    );
+
+  useEffect(() => {
+    if (!pendingAccountReadyNotice && !socialPromptEligible) {
+      setModalLayerOpen(false);
+      return;
+    }
+    const syncModalLayer = () => {
+      setModalLayerOpen(
+        Boolean(
+          document.querySelector(
+            '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+          ),
+        ),
+      );
+    };
+    syncModalLayer();
+    const observer = new MutationObserver(syncModalLayer);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [pendingAccountReadyNotice, socialPromptEligible]);
+
+  useEffect(() => {
+    if (!pendingAccountReadyNotice || accountReadyNotice) return;
+    if (modalLayerOpen || privyModalOpen) return;
+    if (
+      document.querySelector(
+        '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+      )
+    ) {
+      return;
+    }
+    setAccountReadyNotice(pendingAccountReadyNotice);
+    setPendingAccountReadyNotice(null);
+  }, [
+    pendingAccountReadyNotice,
+    accountReadyNotice,
+    modalLayerOpen,
+    privyModalOpen,
+  ]);
+
+  useEffect(() => {
+    if (!socialPromptEligible || socialPromptBlocked) return;
+    const timer = window.setTimeout(() => {
+      socialLinkPromptTimerRef.current = null;
+      if (socialLinkPromptSeenRef.current) return;
+      if (!authenticatedRef.current || signingOutRef.current) return;
+      socialLinkPromptSeenRef.current = true;
+      writeSocialLinkPromptSeen();
+      setSocialLinkPromptOpen(true);
+    }, SOCIAL_LINK_PROMPT_DELAY_MS);
+    socialLinkPromptTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (socialLinkPromptTimerRef.current === timer) {
+        socialLinkPromptTimerRef.current = null;
+      }
+    };
+  }, [socialPromptEligible, socialPromptBlocked]);
+
+  useEffect(() => {
+    if (!socialLinkPromptOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSocialLinkPromptOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [socialLinkPromptOpen]);
 
   useEffect(() => {
     if (config.stellarNetwork !== 'public') return;
@@ -6021,6 +6204,18 @@ export function WalletApp({
 
   async function provisionStellarWallet() {
     if (creatingWalletRef.current || creatingWallet) return;
+    const runId = provisionRunRef.current + 1;
+    provisionRunRef.current = runId;
+    const isCurrentRun = () =>
+      provisionRunRef.current === runId &&
+      !signingOutRef.current &&
+      authenticatedRef.current;
+    const finishRun = () => {
+      if (provisionRunRef.current !== runId) return;
+      setProvisioningStatus(null);
+      creatingWalletRef.current = false;
+      setCreatingWallet(false);
+    };
     creatingWalletRef.current = true;
     setCreatingWallet(true);
     setWalletError('');
@@ -6037,71 +6232,89 @@ export function WalletApp({
     let createdAddress = '';
     try {
       const { wallet } = await createWallet({ chainType: 'stellar' });
+      if (!isCurrentRun()) return;
       createdAddress = wallet.address;
       setWalletAddressOverride(wallet.address);
       setProfile((current) =>
         current ? { ...current, stellarAddress: wallet.address } : current,
       );
+      setProvisioningStatus(
+        config.stellarNetwork === 'testnet'
+          ? {
+              message: 'Activating your account in the background…',
+              detail:
+                'Adding 10,000 test XLM to your testnet wallet. You can keep using Fliud while this finishes.',
+            }
+          : {
+              message: 'Finishing your wallet setup…',
+              detail:
+                'Registering your wallet and preparing supported assets in the background.',
+            },
+      );
     } catch (error) {
+      if (!isCurrentRun()) return;
       setWalletError(
         error instanceof Error ? error.message : 'Could not create your wallet.',
       );
-      setProvisioningStatus(null);
       setBalancesLoading(false);
       setBalancesLoaded(true);
-      creatingWalletRef.current = false;
-      setCreatingWallet(false);
+      finishRun();
       return;
     }
 
     try {
       await refreshUserSafely();
+      if (!isCurrentRun()) return;
       let activated = false;
       if (config.stellarNetwork === 'testnet') {
-        setProvisioningStatus({
-          message: 'Activating your account…',
-          detail:
-            'Adding 10,000 test XLM to your testnet wallet. This usually takes a few seconds.',
-        });
         activated = await ensureAccountForTransaction(createdAddress).catch(() => false);
+        if (!isCurrentRun()) return;
       }
       setProvisioningStatus({
         message: 'Finishing your wallet setup…',
-        detail: 'Registering your wallet and preparing supported assets.',
+        detail:
+          'Registering your wallet and preparing supported assets in the background.',
       });
       const token =
         (await getIdentityToken().catch(() => null)) ?? identityToken;
       if (!token) {
         throw new Error('Sign in again to finish setting up your wallet.');
       }
+      if (!isCurrentRun()) return;
       try {
         await registerWallet(token, createdAddress);
       } catch {
         // /api/me reconciles the linked Privy wallet below.
       }
+      if (!isCurrentRun()) return;
       const nextProfile = await getWalletProfile(token).catch(() => null);
+      if (!isCurrentRun()) return;
       if (nextProfile) setProfile(nextProfile);
       if (activated) {
         void prepareAutoTrustlines(createdAddress).catch(() => false);
       }
       setProvisioningStatus({
         message: 'Loading your wallet…',
-        detail: 'Fetching your balances so you can get started.',
+        detail:
+          'Fetching your balances in the background. You can keep using Fliud.',
       });
       const nextBalances = await getBalancesAfterActivation(token, activated, false);
+      if (!isCurrentRun()) return;
       applyBalances(nextBalances);
       setBalancesLoading(false);
       setBalancesLoaded(true);
       setPricesPending(nextBalances.hasUnpricedBalances);
       if (activated && config.stellarNetwork === 'testnet') {
-        setAccountReadyNotice(createdAddress);
+        setPendingAccountReadyNotice(createdAddress);
       }
       if (nextBalances.hasUnpricedBalances) {
         void getWalletBalances(token)
           .then((priced) => {
+            if (!isCurrentRun()) return;
             applyBalanceSnapshot(priced);
           })
           .catch(() => {
+            if (!isCurrentRun()) return;
             setPricesPending(true);
             setPricesRetrying(false);
             setPriceRetryAfterMs(5_000);
@@ -6109,26 +6322,30 @@ export function WalletApp({
       }
       void loadActivityStaged(token);
       void getFeePolicy(token)
-        .then((nextFees) => setFeePolicy(nextFees))
+        .then((nextFees) => {
+          if (isCurrentRun()) setFeePolicy(nextFees);
+        })
         .catch(() => {
           // Fee policy is retried when the user needs it.
         });
       inboxCache.current.clear();
       void loadInboxPage(token, inboxFilterRef.current, 1, { force: true });
     } catch (error) {
+      if (!isCurrentRun()) return;
       setBalancesLoading(false);
       setBalancesLoaded(true);
       setPricesPending(false);
       setPricesRetrying(false);
+      if (!balancesRef.current.length) {
+        setBalancesError('Could not load your assets.');
+      }
       showError(
         'Wallet created, but refresh failed',
         error,
         'Your wallet was created, but account details could not be refreshed.',
       );
     } finally {
-      setProvisioningStatus(null);
-      creatingWalletRef.current = false;
-      setCreatingWallet(false);
+      finishRun();
     }
   }
 
@@ -6335,6 +6552,10 @@ export function WalletApp({
   }
 
   function walletActivationBlocked() {
+    if (setupInProgress) {
+      setMessage('Your account is still activating. Try again in a moment.');
+      return true;
+    }
     if (!mainnetNeedsFunding) return false;
     openFundingNotice();
     return true;
@@ -7738,15 +7959,6 @@ export function WalletApp({
     );
   }
 
-  if (creatingWallet && provisioningStatus) {
-    return (
-      <StatusScreen
-        message={provisioningStatus.message}
-        detail={provisioningStatus.detail}
-      />
-    );
-  }
-
   const rawName =
     profileIdentity.name ??
     user?.email?.address ??
@@ -7778,6 +7990,12 @@ export function WalletApp({
     !accountExists &&
     !walletError &&
     !creatingWallet;
+  const backgroundSetupStatus = creatingWallet ? provisioningStatus : null;
+  const setupInProgress = backgroundSetupStatus !== null;
+  const activationBlocksActions = mainnetNeedsFunding || setupInProgress;
+  const activationBlockedTitle = setupInProgress
+    ? 'Your account is still activating. Try again in a moment.'
+    : 'Activate your wallet with a small XLM balance first.';
   const activeActionLabels: string[] = [];
   if (claimAllPreparing) activeActionLabels.push('Preparing Claim all');
   if (claimingId === 'all') activeActionLabels.push('Claiming all payments');
@@ -8018,6 +8236,7 @@ export function WalletApp({
       setStatementExporting(null);
     }
   }
+  const displayBalances = withDefaultAssetBalances(balances);
   const totalDisplay = hideBalances
     ? HIDDEN_AMOUNT
     : !balances.length
@@ -8429,6 +8648,21 @@ export function WalletApp({
         </header>
 
         <main className="page">
+          {backgroundSetupStatus ? (
+            <div
+              className="account-activation-progress"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <span className="account-activation-spinner" aria-hidden="true" />
+              <span className="account-activation-copy">
+                <strong>{backgroundSetupStatus.message}</strong>
+                <small>{backgroundSetupStatus.detail}</small>
+              </span>
+            </div>
+          ) : null}
+
           {message ? (
             <div className="banner" role="status">
               <span>{message}</span>
@@ -8587,31 +8821,7 @@ export function WalletApp({
                     <div className="skeleton-row" />
                     <div className="skeleton-row" />
                   </>
-                ) : balances.length ? (
-                  balances.map((balance) => (
-                    <div className="asset-row" key={balance.asset}>
-                      <span className="asset-avatar token-avatar">
-                        <TokenLogo symbol={balance.code} size={40} />
-                      </span>
-                      <div className="asset-info">
-                        <strong>{balance.code}</strong>
-                        <small>{assetSubtitle(balance)}</small>
-                      </div>
-                      <div className="asset-figures">
-                        <strong>
-                          {hideBalances ? HIDDEN_AMOUNT : formatTokenAmount(balance.amount)}
-                        </strong>
-                        <small>
-                          {hideBalances
-                            ? HIDDEN_AMOUNT
-                            : balance.valueUsd !== null
-                              ? formatUsd(balance.valueUsd)
-                              : 'N/A'}
-                        </small>
-                      </div>
-                    </div>
-                  ))
-                ) : balancesError ? (
+                ) : balancesError && !balances.length ? (
                   <div className="empty-state compact">
                     <span className="empty-icon"><Icon name="wallet" size={20} /></span>
                     <strong>Could not load assets</strong>
@@ -8628,6 +8838,33 @@ export function WalletApp({
                       </button>
                     </div>
                   </div>
+                ) : displayBalances.length ? (
+                  displayBalances.map((balance) => (
+                    <div
+                      className={`asset-row${isZeroBalance(balance) ? ' is-zero' : ''}`}
+                      key={balance.asset}
+                    >
+                      <span className="asset-avatar token-avatar">
+                        <TokenLogo symbol={balance.code} size={40} />
+                      </span>
+                      <div className="asset-info">
+                        <strong>{qrAssetLabel(balance.code)}</strong>
+                        <small>{assetSubtitle(balance)}</small>
+                      </div>
+                      <div className="asset-figures">
+                        <strong>
+                          {hideBalances ? HIDDEN_AMOUNT : formatTokenAmount(balance.amount)}
+                        </strong>
+                        <small>
+                          {hideBalances
+                            ? HIDDEN_AMOUNT
+                            : balance.valueUsd !== null
+                              ? formatUsd(balance.valueUsd)
+                              : 'N/A'}
+                        </small>
+                      </div>
+                    </div>
+                  ))
                 ) : (
                   <div className="empty-state compact">
                     <span className="empty-icon"><Icon name="wallet" size={20} /></span>
@@ -8732,7 +8969,7 @@ export function WalletApp({
                             hideAmounts={hideBalances}
                             walletAddress={address}
                             refundingId={refundingId}
-                            activationRequired={mainnetNeedsFunding}
+                            activationRequired={activationBlocksActions}
                             onRefund={refundDeposit}
                           />
                         ) : null}
@@ -9016,7 +9253,7 @@ export function WalletApp({
                                   hideAmounts={hideBalances}
                                   walletAddress={address}
                                   refundingId={refundingId}
-                                  activationRequired={mainnetNeedsFunding}
+                                  activationRequired={activationBlocksActions}
                                   onRefund={refundDeposit}
                                 />
                               ) : null}
@@ -9187,11 +9424,11 @@ export function WalletApp({
                           claimingId !== null ||
                           !address ||
                           claimAllPreparing ||
-                          mainnetNeedsFunding
+                          activationBlocksActions
                         }
                         title={
-                          mainnetNeedsFunding
-                            ? 'Activate your wallet with a small XLM balance first.'
+                          activationBlocksActions
+                            ? activationBlockedTitle
                             : undefined
                         }
                       >
@@ -9280,11 +9517,11 @@ export function WalletApp({
                                 claimingId !== null ||
                                 !address ||
                                 !deposit.claimable ||
-                                mainnetNeedsFunding
+                                activationBlocksActions
                               }
                               title={
-                                mainnetNeedsFunding
-                                  ? 'Activate your wallet with a small XLM balance first.'
+                                activationBlocksActions
+                                  ? activationBlockedTitle
                                   : !deposit.claimable
                                     ? 'Checking this payment on-chain…'
                                     : undefined
@@ -10024,7 +10261,7 @@ export function WalletApp({
                                   <TokenLogo symbol={balance.code} size={34} />
                                 </span>
                                 <span className="asset-picker-option-copy">
-                                  <strong>{balance.code}</strong>
+                                  <strong>{qrAssetLabel(balance.code)}</strong>
                                   <small>{assetSubtitle(balance)}</small>
                                 </span>
                                 <span className="asset-picker-option-balance">
@@ -10343,7 +10580,13 @@ export function WalletApp({
                     ) : null}
                   </div>
                 ) : null}
-                {mainnetNeedsFunding ? (
+                {setupInProgress ? (
+                  <p className="form-note funding-action-note" role="status">
+                    {config.stellarNetwork === 'testnet'
+                      ? 'Your account is activating in the background. Sending will be available in a moment.'
+                      : 'Your wallet is finishing setup. Sending will be available in a moment.'}
+                  </p>
+                ) : mainnetNeedsFunding ? (
                   <p className="form-note funding-action-note" role="status">
                     Add XLM to activate your wallet before sending.{' '}
                     <button
@@ -10363,7 +10606,7 @@ export function WalletApp({
                   disabled={
                     sending ||
                     !address ||
-                    mainnetNeedsFunding ||
+                    activationBlocksActions ||
                     recipientPreviewBlocking ||
                     (sendIdentityType === 'discord_oauth' &&
                       recipientPreview?.resolution === 'ambiguous') ||
@@ -10371,8 +10614,8 @@ export function WalletApp({
                     (sendAmountTouched && Boolean(sendAmountValidationError))
                   }
                   title={
-                    mainnetNeedsFunding
-                      ? 'Activate your wallet with a small XLM balance first.'
+                    activationBlocksActions
+                      ? activationBlockedTitle
                       : undefined
                   }
                   onPointerDown={(event) => {
@@ -11414,6 +11657,71 @@ export function WalletApp({
                 Start using Fliud
               </button>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {socialLinkPromptOpen ? (
+        <div
+          className="social-nudge-overlay"
+          role="presentation"
+          onClick={() => setSocialLinkPromptOpen(false)}
+        >
+          <div
+            className="social-nudge-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="social-nudge-title"
+            aria-describedby="social-nudge-copy"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setSocialLinkPromptOpen(false)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <div className="social-nudge-visual" aria-hidden="true">
+              <span className="social-nudge-halo" />
+              <div className="social-nudge-icons">
+                <span className="social-nudge-icon">
+                  <ProviderLogo type="twitter_oauth" size={18} />
+                </span>
+                <span className="social-nudge-icon">
+                  <ProviderLogo type="discord_oauth" size={19} />
+                </span>
+                <span className="social-nudge-icon">
+                  <ProviderLogo type="github_oauth" size={18} />
+                </span>
+                <span className="social-nudge-icon">
+                  <ProviderLogo type="instagram_oauth" size={18} />
+                </span>
+                <span className="social-nudge-icon">
+                  <ProviderLogo type="telegram" size={18} />
+                </span>
+              </div>
+            </div>
+            <p className="overline">SOCIAL ACCOUNTS</p>
+            <h2 id="social-nudge-title">Make it easier to get paid</h2>
+            <p className="social-nudge-copy" id="social-nudge-copy">
+              Link a social account so people can send to your handle instead of
+              your wallet address.
+            </p>
+            <div className="social-nudge-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setSocialLinkPromptOpen(false);
+                  setSection('profile');
+                }}
+              >
+                Open profile
+              </button>
+            </div>
+            <p className="social-nudge-note">You can change this anytime.</p>
           </div>
         </div>
       ) : null}

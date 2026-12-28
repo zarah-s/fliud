@@ -18,15 +18,35 @@
     />
     <script>
       (function () {
-        var theme = 'light';
+        var stored = null;
         try {
-          if (window.localStorage.getItem('fliud-theme') === 'dark') theme = 'dark';
+          stored = window.localStorage.getItem('fliud-theme-choice-v1');
         } catch (error) {
-          theme = 'light';
+          stored = null;
         }
-        document.documentElement.dataset.theme = theme;
-        var meta = document.querySelector('meta[name="theme-color"]');
-        if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#f5f5f4');
+        var media = window.matchMedia
+          ? window.matchMedia('(prefers-color-scheme: dark)')
+          : null;
+        function applyTheme(theme) {
+          document.documentElement.dataset.theme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#f5f5f4');
+        }
+        function currentTheme() {
+          if (stored === 'light' || stored === 'dark') return stored;
+          return media && media.matches ? 'dark' : 'light';
+        }
+        applyTheme(currentTheme());
+        if ((stored !== 'light' && stored !== 'dark') && media) {
+          var sync = function () {
+            applyTheme(media.matches ? 'dark' : 'light');
+          };
+          if (typeof media.addEventListener === 'function') {
+            media.addEventListener('change', sync);
+          } else if (typeof media.addListener === 'function') {
+            media.addListener(sync);
+          }
+        }
       })();
     </script>
     <style>

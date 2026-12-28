@@ -10,6 +10,7 @@ try {
   window.localStorage.removeItem('fliud-wallet-cache-v1');
   window.localStorage.removeItem('fliud-confirmed-recipients-v1');
   window.localStorage.removeItem('fliud-active-section-v1');
+  window.localStorage.removeItem('fliud-theme');
 } catch {
   // Storage can be unavailable in restricted browser contexts.
 }
@@ -72,29 +73,70 @@ function MissingPrivyConfiguration() {
 const appId = (import.meta.env.VITE_PRIVY_APP_ID ?? '').trim();
 
 type Theme = 'light' | 'dark';
+const THEME_STORAGE_KEY = 'fliud-theme-choice-v1';
 
-function readStoredTheme(): Theme {
+function readStoredThemeChoice(): Theme | null {
   try {
-    return window.localStorage.getItem('fliud-theme') === 'dark' ? 'dark' : 'light';
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === 'light' || stored === 'dark') return stored;
+  } catch {
+    // Fall back to the device preference when storage is unavailable.
+  }
+  return null;
+}
+
+function deviceTheme(): Theme {
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+      ? 'dark'
+      : 'light';
   } catch {
     return 'light';
   }
 }
 
-const initialTheme = readStoredTheme();
-document.documentElement.dataset.theme = initialTheme;
+function applyDocumentTheme(theme: Theme) {
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', theme === 'dark' ? '#0b0b0b' : '#f4f4f3');
+  }
+}
+
+const storedThemeChoice = readStoredThemeChoice();
+const initialTheme = storedThemeChoice ?? deviceTheme();
+applyDocumentTheme(initialTheme);
 
 function AppRoot() {
   const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [manualTheme, setManualTheme] = useState<Theme | null>(storedThemeChoice);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    applyDocumentTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (manualTheme || !window.matchMedia) return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => setTheme(media.matches ? 'dark' : 'light');
+    sync();
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', sync);
+      return () => media.removeEventListener('change', sync);
+    }
+    media.addListener(sync);
+    return () => media.removeListener(sync);
+  }, [manualTheme]);
+
+  function chooseTheme(nextTheme: Theme) {
+    setTheme(nextTheme);
+    setManualTheme(nextTheme);
     try {
-      window.localStorage.setItem('fliud-theme', theme);
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
     } catch {
       // Preference stays in memory when storage is unavailable.
     }
-  }, [theme]);
+  }
 
   return (
     <PrivyProvider
@@ -121,7 +163,7 @@ function AppRoot() {
         },
       }}
     >
-      <WalletApp theme={theme} onThemeChange={setTheme} />
+      <WalletApp theme={theme} onThemeChange={chooseTheme} />
     </PrivyProvider>
   );
 }

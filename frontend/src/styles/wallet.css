@@ -1266,6 +1266,74 @@ select:focus-visible {
   background: var(--wash);
 }
 
+.account-activation-progress {
+  position: fixed;
+  top: 18px;
+  left: calc(50% + 126px);
+  z-index: 89;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(430px, calc(100vw - 28px));
+  padding: 12px 15px 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background:
+    linear-gradient(
+      110deg,
+      color-mix(in srgb, var(--wash) 72%, transparent),
+      transparent 72%
+    ),
+    var(--surface);
+  box-shadow:
+    0 12px 34px rgba(0, 0, 0, 0.14),
+    0 1px 2px rgba(0, 0, 0, 0.04);
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: account-activation-in 320ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
+}
+
+.account-activation-spinner {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  border: 2px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: spin 0.85s linear infinite;
+}
+
+.account-activation-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.account-activation-copy strong {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.account-activation-copy small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+@keyframes account-activation-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -5px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
 .funding-action-note {
   margin-bottom: 10px;
   text-align: left;
@@ -1770,6 +1838,16 @@ select:focus-visible {
 
 .asset-row:last-child {
   border-bottom: 0;
+}
+
+.asset-row.is-zero .asset-avatar {
+  opacity: 0.55;
+}
+
+.asset-row.is-zero .asset-info strong,
+.asset-row.is-zero .asset-figures strong {
+  color: var(--muted);
+  font-weight: 500;
 }
 
 .asset-avatar {
@@ -4812,6 +4890,159 @@ select:focus-visible {
   cursor: default;
 }
 
+.social-nudge-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 98;
+  display: grid;
+  padding: 20px;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+  overscroll-behavior: contain;
+  animation: social-nudge-fade 380ms ease both;
+}
+
+:root[data-theme='dark'] .social-nudge-overlay {
+  background: rgba(0, 0, 0, 0.46);
+}
+
+.social-nudge-dialog {
+  position: relative;
+  width: min(382px, 100%);
+  max-height: calc(100vh - 40px);
+  max-height: calc(100dvh - 40px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 30px 26px 22px;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: var(--surface);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.18);
+  text-align: center;
+  animation: social-nudge-dialog-in 540ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.social-nudge-visual {
+  position: relative;
+  display: grid;
+  min-height: 78px;
+  margin: 0 auto 16px;
+  place-items: center;
+}
+
+.social-nudge-halo {
+  position: absolute;
+  width: 168px;
+  height: 78px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, var(--wash), transparent 72%);
+}
+
+.social-nudge-icons {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.07);
+}
+
+.social-nudge-icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  animation: social-nudge-icon-in 460ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+}
+
+.social-nudge-icon:nth-child(2) {
+  animation-delay: 60ms;
+}
+
+.social-nudge-icon:nth-child(3) {
+  animation-delay: 120ms;
+}
+
+.social-nudge-icon:nth-child(4) {
+  animation-delay: 180ms;
+}
+
+.social-nudge-icon:nth-child(5) {
+  animation-delay: 240ms;
+}
+
+.social-nudge-dialog h2 {
+  margin: 8px 0;
+  font-size: 22px;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.social-nudge-copy {
+  max-width: 300px;
+  margin: 0 auto 20px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.social-nudge-actions .btn {
+  width: 100%;
+  min-height: 44px;
+}
+
+.social-nudge-note {
+  margin: 12px 0 0;
+  color: var(--muted-2);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+@keyframes social-nudge-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes social-nudge-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes social-nudge-icon-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes success-fade {
   from {
     opacity: 0;
@@ -5572,6 +5803,12 @@ select:focus-visible {
     padding: 0 18px;
     border-bottom: 1px solid var(--line);
     background: var(--surface);
+  }
+
+  .account-activation-progress {
+    top: calc(72px + env(safe-area-inset-top));
+    left: 50%;
+    width: min(440px, calc(100vw - 24px));
   }
 
   .mobile-top-right {
@@ -6365,6 +6602,29 @@ select:focus-visible {
 }
 
 @media (max-width: 620px) {
+  .social-nudge-overlay {
+    padding: 14px;
+  }
+
+  .social-nudge-dialog {
+    padding: 28px 18px 18px;
+    border-radius: 22px;
+  }
+
+  .social-nudge-icons {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .social-nudge-icon {
+    width: 36px;
+    height: 36px;
+  }
+
+  .social-nudge-dialog h2 {
+    font-size: 20px;
+  }
+
   .view-head {
     display: block;
     margin-bottom: 20px;
@@ -6831,9 +7091,14 @@ select:focus-visible {
   .success-check,
   .success-ring,
   .success-spark,
+  .social-nudge-overlay,
+  .social-nudge-dialog,
+  .social-nudge-icon,
   .action-progress,
   .action-progress-bar,
   .action-progress-spinner,
+  .account-activation-progress,
+  .account-activation-spinner,
   .section-spinner,
   .skeleton-row {
     animation: none;
