@@ -3,8 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f5f4" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f5f4" />
     <meta name="color-scheme" content="light dark" />
     <meta name="robots" content="noindex" />
     <title>Page not found · Fliud</title>
@@ -17,6 +16,19 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        var theme = 'light';
+        try {
+          if (window.localStorage.getItem('fliud-theme') === 'dark') theme = 'dark';
+        } catch (error) {
+          theme = 'light';
+        }
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#f5f5f4');
+      })();
+    </script>
     <style>
       :root {
         color-scheme: light;
@@ -47,33 +59,31 @@
         --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
       }
 
-      @media (prefers-color-scheme: dark) {
-        :root {
-          color-scheme: dark;
-          --paper: #000000;
-          --surface: #0a0a0a;
-          --ink: #cfcfcb;
-          --muted: #80807c;
-          --line: #1b1b1a;
-          --line-strong: #2f2f2d;
-          --halo: rgba(255, 255, 255, 0.04);
-          --dot: #666663;
-          --code-top: #4c4c49;
-          --code-mid: #232322;
-          --code-bottom: #0b0b0a;
-          --code-edge: rgba(255, 255, 255, 0.055);
-          --code-shadow: rgba(0, 0, 0, 0.95);
-          --pill-shadow: 0 10px 26px rgba(255, 255, 255, 0.02);
-          --btn-primary-bg: #141413;
-          --btn-primary-fg: #e2e2de;
-          --btn-primary-border: #292927;
-          --btn-primary-hover: #1f1f1e;
-          --btn-primary-shadow: 0 16px 34px rgba(255, 255, 255, 0.05);
-          --btn-secondary-bg: #080808;
-          --btn-secondary-fg: #b9b9b5;
-          --btn-secondary-border: #1e1e1d;
-          --btn-secondary-shadow: 0 12px 28px rgba(255, 255, 255, 0.025);
-        }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --paper: #000000;
+        --surface: #0a0a0a;
+        --ink: #cfcfcb;
+        --muted: #80807c;
+        --line: #1b1b1a;
+        --line-strong: #2f2f2d;
+        --halo: rgba(255, 255, 255, 0.04);
+        --dot: #666663;
+        --code-top: #4c4c49;
+        --code-mid: #232322;
+        --code-bottom: #0b0b0a;
+        --code-edge: rgba(255, 255, 255, 0.055);
+        --code-shadow: rgba(0, 0, 0, 0.95);
+        --pill-shadow: 0 10px 26px rgba(255, 255, 255, 0.02);
+        --btn-primary-bg: #141413;
+        --btn-primary-fg: #e2e2de;
+        --btn-primary-border: #292927;
+        --btn-primary-hover: #1f1f1e;
+        --btn-primary-shadow: 0 16px 34px rgba(255, 255, 255, 0.05);
+        --btn-secondary-bg: #080808;
+        --btn-secondary-fg: #b9b9b5;
+        --btn-secondary-border: #1e1e1d;
+        --btn-secondary-shadow: 0 12px 28px rgba(255, 255, 255, 0.025);
       }
 
       * {

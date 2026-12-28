@@ -84,6 +84,7 @@ import {
   getWalletBalances,
   getWalletClaimableInbox,
   getWalletInbox,
+  getWalletPrices,
   getWalletProfile,
   prepareClaim,
   prepareRefund,
@@ -101,6 +102,7 @@ import type {
   WalletInbox,
   WalletInboxCounts,
   WalletInboxPagination,
+  WalletPriceQuotes,
   WalletProfile,
 } from './lib/walletApi';
 
@@ -1647,7 +1649,7 @@ function mergeBalancesWithPreviousPrices(
   let totalUsd = 0;
   const balances = raw.balances.map((balance) => {
     const prior = previousByAsset.get(balance.asset);
-    if (!prior || prior.priceUsd === null) {
+    if (balance.priceUsd !== null || !prior || prior.priceUsd === null) {
       if (balance.valueUsd === null) hasUnpricedBalances = true;
       else totalUsd += balance.valueUsd;
       return balance;
@@ -1674,6 +1676,16 @@ function mergeBalancesWithPreviousPrices(
     totalUsd: Math.round(totalUsd * 1e8) / 1e8,
     hasUnpricedBalances,
   };
+}
+
+function pricingMetaPending(pricing: WalletBalances['pricing']) {
+  if (!pricing) return false;
+  if (pricing.pending !== undefined) return pricing.pending;
+  return pricing.retryAfterMs != null;
+}
+
+function pricingIsPending(balances: WalletBalances) {
+  return pricingMetaPending(balances.pricing);
 }
 
 function assetSymbol(deposit: { token_symbol: string | null; token_address: string }) {
@@ -3838,6 +3850,7 @@ export function WalletApp({
   const [balancesLoading, setBalancesLoading] = useState(false);
   const [balancesLoaded, setBalancesLoaded] = useState(false);
   const [pricesPending, setPricesPending] = useState(false);
+  const [pricesRetrying, setPricesRetrying] = useState(false);
   const [balancesError, setBalancesError] = useState('');
   const [activityLoading, setActivityLoading] = useState(false);
   const [accountExists, setAccountExists] = useState(false);
@@ -4129,6 +4142,17 @@ export function WalletApp({
     null;
   const selectedSendSymbol = selectedSendBalance?.code ?? 'XLM';
 
+  function applyPricingMeta(pricing: WalletBalances['pricing']) {
+    if (!pricing) {
+      setPriceRetryAfterMs(null);
+      return;
+    }
+    const pending = pricingMetaPending(pricing);
+    setPricesPending(pending);
+    if (!pending) setPricesRetrying(false);
+    setPriceRetryAfterMs(pending ? (pricing.retryAfterMs ?? 5_000) : null);
+  }
+
   function applyBalances(next: WalletBalances) {
     balancesRef.current = next.balances;
     setBalances(next.balances);
@@ -4136,7 +4160,47 @@ export function WalletApp({
     setHasUnpricedBalances(next.hasUnpricedBalances);
     setAccountExists(next.accountExists);
     setNativeReserve(next.nativeReserve ?? FALLBACK_NATIVE_RESERVE);
-    setPriceRetryAfterMs(next.pricing?.retryAfterMs ?? null);
+    applyPricingMeta(next.pricing);
+  }
+
+  function applyBalanceSnapshot(next: WalletBalances) {
+    applyBalances(
+      pricingIsPending(next)
+        ? mergeBalancesWithPreviousPrices(next, balancesRef.current)
+        : next,
+    );
+  }
+
+  function applyWalletPrices(next: WalletPriceQuotes) {
+    const pending = pricingMetaPending(next.pricing);
+    let totalUsd = 0;
+    let hasUnpriced = false;
+    const updated = balancesRef.current.map((balance) => {
+      const quote = next.quotes[balance.asset];
+      if (!quote || (quote.priceUsd === null && pending)) {
+        if (balance.valueUsd === null) hasUnpriced = true;
+        else totalUsd += balance.valueUsd;
+        return balance;
+      }
+      const numericAmount = Number(balance.amount);
+      const valueUsd =
+        quote.priceUsd !== null && Number.isFinite(numericAmount)
+          ? Math.round(numericAmount * quote.priceUsd * 1e8) / 1e8
+          : null;
+      if (valueUsd === null) hasUnpriced = true;
+      else totalUsd += valueUsd;
+      return {
+        ...balance,
+        priceUsd: quote.priceUsd,
+        change24h: quote.change24h,
+        valueUsd,
+      };
+    });
+    balancesRef.current = updated;
+    setBalances(updated);
+    setTotalUsd(Math.round(totalUsd * 1e8) / 1e8);
+    setHasUnpricedBalances(hasUnpriced);
+    applyPricingMeta(next.pricing);
   }
 
   function applyInbox(next: WalletInbox) {
@@ -4407,6 +4471,7 @@ export function WalletApp({
     setBalancesLoading(false);
     setBalancesLoaded(false);
     setPricesPending(false);
+    setPricesRetrying(false);
     setBalancesError('');
     setActivityLoading(false);
     setAccountExists(false);
@@ -4749,7 +4814,7 @@ export function WalletApp({
       polling = true;
       try {
         const next = await getWalletBalances(identityToken);
-        if (active) applyBalances(next);
+        if (active) applyBalanceSnapshot(next);
       } catch {
         // Transient failures retry on the next check.
       } finally {
@@ -4783,42 +4848,71 @@ export function WalletApp({
     fundingNoticeAddress,
   ]);
 
+  const pricesPollingActive = priceRetryAfterMs !== null;
+
   useEffect(() => {
     if (!ready || !authenticated || !identityToken || !address) return;
-    if (priceRetryAfterMs === null) return;
+    if (!pricesPollingActive) return;
     const token = identityToken;
-    const initialDelay = priceRetryAfterMs;
+    const baseDelay = Math.min(Math.max(priceRetryAfterMs ?? 1_500, 1_500), 60_000);
     let active = true;
     let polling = false;
     let timer: number | null = null;
+    let failures = 0;
     function schedule(delay: number) {
       if (!active) return;
       if (timer !== null) window.clearTimeout(timer);
-      const wait = Math.min(Math.max(delay, 1_000), 60_000);
+      const wait = Math.min(Math.max(delay, 1_500), 60_000);
       timer = window.setTimeout(() => {
         void pollQuotes();
       }, wait);
+    }
+    function scheduleFailure() {
+      failures += 1;
+      const delay = Math.min(
+        baseDelay * 2 ** Math.min(failures - 1, 5),
+        60_000,
+      );
+      schedule(delay);
     }
     async function pollQuotes() {
       timer = null;
       if (!active || polling || document.visibilityState === 'hidden') return;
       polling = true;
+      setPricesRetrying(true);
       try {
-        const next = await getWalletBalances(token);
+        const assets = balancesRef.current.map((balance) => balance.asset);
+        const next = await getWalletPrices(token, assets);
         if (!active) return;
-        applyBalances(next);
-        const retry = next.pricing?.retryAfterMs;
-        if (retry !== null && retry !== undefined) schedule(retry);
+        failures = 0;
+        if (assets.some((asset) => !(asset in next.quotes))) {
+          const full = await getWalletBalances(token);
+          if (!active) return;
+          applyBalanceSnapshot(full);
+          if (pricingIsPending(full)) {
+            setPricesPending(true);
+            schedule(Math.max(full.pricing?.retryAfterMs ?? baseDelay, 3_000));
+          }
+          return;
+        }
+        applyWalletPrices(next);
+        if (pricingMetaPending(next.pricing)) {
+          setPricesPending(true);
+          schedule(Math.max(next.pricing.retryAfterMs ?? baseDelay, 3_000));
+        }
       } catch {
-        schedule(Math.max(initialDelay, 10_000));
+        if (!active) return;
+        setPricesPending(true);
+        scheduleFailure();
       } finally {
         polling = false;
       }
     }
-    schedule(initialDelay);
+    schedule(baseDelay);
     const onFocusOrVisible = () => {
       if (document.visibilityState !== 'visible' || polling) return;
-      schedule(1_000);
+      failures = 0;
+      schedule(1_500);
     };
     document.addEventListener('visibilitychange', onFocusOrVisible);
     window.addEventListener('focus', onFocusOrVisible);
@@ -4828,7 +4922,38 @@ export function WalletApp({
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       window.removeEventListener('focus', onFocusOrVisible);
     };
-  }, [ready, authenticated, identityToken, address, priceRetryAfterMs]);
+  }, [ready, authenticated, identityToken, address, pricesPollingActive]);
+
+  useEffect(() => {
+    if (!ready || !authenticated || !identityToken || !address) return;
+    if (!balancesLoaded || !accountExists || pricesPollingActive) return;
+    let active = true;
+    let lastRefreshAt = Date.now();
+    const refreshIfStale = () => {
+      if (!active || document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRefreshAt < 10_000) return;
+      lastRefreshAt = Date.now();
+      void refreshWallet(identityToken).catch(() => undefined);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshIfStale();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', refreshIfStale);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', refreshIfStale);
+    };
+  }, [
+    ready,
+    authenticated,
+    identityToken,
+    address,
+    balancesLoaded,
+    accountExists,
+    pricesPollingActive,
+  ]);
 
   useEffect(() => {
     if (!fundingNoticeAddress) return;
@@ -5073,6 +5198,7 @@ export function WalletApp({
     setBalancesLoading(true);
     setBalancesLoaded(false);
     setPricesPending(balancesRef.current.length > 0);
+    setPricesRetrying(false);
     setBalancesError('');
     setActivityLoading(false);
     setMessage('');
@@ -5087,6 +5213,7 @@ export function WalletApp({
         setBalancesLoading(false);
         setBalancesLoaded(true);
         setPricesPending(false);
+        setPricesRetrying(false);
         showError('Could not load wallet', error, 'Wallet service is unavailable.');
         return;
       }
@@ -5097,6 +5224,7 @@ export function WalletApp({
       if (!nextProfile.stellarAddress) {
         setBalancesLoading(false);
         setPricesPending(false);
+        setPricesRetrying(false);
         return;
       }
       void loadBalancesStaged(identityToken, isActive);
@@ -5138,7 +5266,10 @@ export function WalletApp({
     if (!balances.length && !inbox.length && !activity.length) {
       if (cached.balances) {
         applyBalances(cached.balances);
-        if (cached.balances.balances.length) setPricesPending(true);
+        if (cached.balances.balances.length) {
+          setPricesPending(true);
+          setPricesRetrying(false);
+        }
       }
       if (cached.inbox) {
         const filter = cached.inboxFilter ?? 'unclaimed';
@@ -5315,6 +5446,7 @@ export function WalletApp({
     setBalancesLoading(true);
     setBalancesLoaded(false);
     setPricesPending(false);
+    setPricesRetrying(false);
     setBalancesError('');
     setProvisioningStatus({
       message: 'Creating your wallet…',
@@ -5385,11 +5517,11 @@ export function WalletApp({
       if (nextBalances.hasUnpricedBalances) {
         void getWalletBalances(token)
           .then((priced) => {
-            applyBalances(priced);
-            setPricesPending(false);
+            applyBalanceSnapshot(priced);
           })
           .catch(() => {
-            setPricesPending(false);
+            setPricesPending(true);
+            setPricesRetrying(false);
             setPriceRetryAfterMs(5_000);
           });
       }
@@ -5405,6 +5537,7 @@ export function WalletApp({
       setBalancesLoading(false);
       setBalancesLoaded(true);
       setPricesPending(false);
+      setPricesRetrying(false);
       showError(
         'Wallet created, but refresh failed',
         error,
@@ -5632,7 +5765,7 @@ export function WalletApp({
     setFundingCheckMessage('');
     try {
       const next = await getWalletBalances(identityToken);
-      applyBalances(next);
+      applyBalanceSnapshot(next);
       if (!next.accountExists) {
         setFundingCheckMessage(
           "No active account yet. We'll keep checking automatically. Newly funded wallets can take a few seconds to appear.",
@@ -5775,34 +5908,22 @@ export function WalletApp({
     setBalancesLoading(true);
     setBalancesLoaded(false);
     setPricesPending(balancesRef.current.length > 0);
+    setPricesRetrying(false);
     setBalancesError('');
-    let raw: WalletBalances | null = null;
     try {
-      raw = await getWalletBalances(token, { includePrices: false });
+      const next = await getWalletBalances(token);
       if (!isActive()) return;
-      applyBalances(mergeBalancesWithPreviousPrices(raw, balancesRef.current));
+      applyBalanceSnapshot(next);
       setBalancesLoading(false);
       setBalancesLoaded(true);
-      setPricesPending(raw.hasUnpricedBalances);
-      if (!raw.hasUnpricedBalances) return;
-    } catch {
-      if (!isActive()) return;
-    }
-    try {
-      const priced = await getWalletBalances(token);
-      if (!isActive()) return;
-      applyBalances(priced);
-      setBalancesLoading(false);
-      setBalancesLoaded(true);
-      setPricesPending(false);
     } catch (error) {
       if (!isActive()) return;
       setBalancesLoading(false);
       setBalancesLoaded(true);
       setPricesPending(false);
-      if (raw) {
-        setPriceRetryAfterMs(5_000);
-      } else {
+      setPricesRetrying(false);
+      setPriceRetryAfterMs(null);
+      if (!balancesRef.current.length) {
         setBalancesError(
           error instanceof Error && error.message
             ? error.message
@@ -5831,7 +5952,7 @@ export function WalletApp({
     const filter = inboxFilterRef.current;
     const page = inboxPageRef.current;
     void getWalletBalances(token)
-      .then((nextBalances) => applyBalances(nextBalances))
+      .then((nextBalances) => applyBalanceSnapshot(nextBalances))
       .catch(() => undefined);
     void getWalletActivity(token)
       .then((nextActivity) =>
@@ -5853,7 +5974,7 @@ export function WalletApp({
       .then((nextProfile) => setProfile(nextProfile))
       .catch(() => undefined);
     void getWalletBalances(token)
-      .then((nextBalances) => applyBalances(nextBalances))
+      .then((nextBalances) => applyBalanceSnapshot(nextBalances))
       .catch(() => undefined);
     void getWalletActivity(token)
       .then((nextActivity) =>
@@ -7329,6 +7450,8 @@ export function WalletApp({
     : balancesLoading && !balances.length
       ? '...'
       : totalDisplay;
+  const showPriceLoader =
+    pricesPending && balances.some((balance) => balance.priceUsd === null);
   const balanceSizeClass =
     balanceDisplay.length > 18
       ? ' is-xlong'
@@ -7861,15 +7984,17 @@ export function WalletApp({
 
               <div className="section-head">
                 <h2>Assets</h2>
-                {balancesLoading && !balances.length ? (
+                {balancesLoading ? (
                   <span className="section-status" role="status" aria-live="polite">
                     <span className="section-spinner" aria-hidden="true" />
                     Fetching assets…
                   </span>
-                ) : pricesPending ? (
+                ) : showPriceLoader ? (
                   <span className="section-status" role="status" aria-live="polite">
                     <span className="section-spinner" aria-hidden="true" />
-                    Estimating prices…
+                    {pricesRetrying
+                      ? 'Retrying price estimates…'
+                      : 'Estimating prices…'}
                   </span>
                 ) : null}
               </div>
@@ -9348,8 +9473,10 @@ export function WalletApp({
                     <span>
                       {sendUsdValue !== null
                         ? `≈ ${formatUsd(sendUsdValue)}`
-                        : pricesPending
-                          ? 'Fetching USD value…'
+                        : selectedSendPrice === null && pricesPending
+                          ? pricesRetrying
+                            ? 'Retrying price estimates…'
+                            : 'Estimating prices…'
                           : 'USD value unavailable'}
                     </span>
                     <span>

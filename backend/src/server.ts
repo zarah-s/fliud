@@ -32,7 +32,14 @@ import {
   ProofRateLimitError,
   warmIdentityProof,
 } from "./proofs.js";
-import { getUsdQuotes, stablecoinUsdFallback, usdPriceKey } from "./prices.js";
+import {
+  isObservedUsdPriceKey,
+  lookupUsdQuotes,
+  rememberUsdPriceKeys,
+  stablecoinUsdFallback,
+  startUsdQuotePrewarm,
+  usdPriceKey,
+} from "./prices.js";
 import {
   NotFoundError,
   readDeposit,
@@ -768,7 +775,7 @@ app.get(
         balances: [],
         totalUsd: 0,
         hasUnpricedBalances: false,
-        pricing: { stale: false, retryAfterMs: null },
+        pricing: { stale: false, pending: false, retryAfterMs: null },
       });
       return;
     }
@@ -800,7 +807,7 @@ app.get(
         balances: [],
         totalUsd: 0,
         hasUnpricedBalances: false,
-        pricing: { stale: false, retryAfterMs: null },
+        pricing: { stale: false, pending: false, retryAfterMs: null },
       });
       return;
     }
@@ -851,6 +858,11 @@ app.get(
           Number(balance.amount) > 0,
       );
 
+    const priceKeys = parsed
+      .map((balance) => balance.priceKey)
+      .filter((key): key is string => Boolean(key));
+    rememberUsdPriceKeys(priceKeys);
+
     if (!includePrices) {
       const unpriced = parsed.map((balance) => ({
         asset: balance.asset,
@@ -872,20 +884,19 @@ app.get(
         hasUnpricedBalances: unpriced.length > 0,
         pricing: {
           stale: false,
+          pending: false,
           retryAfterMs: null,
         },
       });
       return;
     }
 
-    const quotes = await getUsdQuotes(
-      parsed
-        .map((balance) => balance.priceKey)
-        .filter((key): key is string => Boolean(key)),
-    );
-
-    let hasStalePrice = false;
-    let priceRetryAfterMs: number | null = null;
+    const {
+      quotes,
+      pending: pricingPending,
+      retryAfterMs: priceRetryAfterMs,
+      hasStale: hasStalePrice,
+    } = lookupUsdQuotes(priceKeys);
 
     const balances = parsed.map((balance) => {
       const resolved = balance.priceKey
@@ -893,13 +904,6 @@ app.get(
         : undefined;
       const quote =
         resolved?.quote ?? stablecoinUsdFallback(balance.code, balance.issuer);
-      if (resolved?.stale) hasStalePrice = true;
-      if (resolved?.retryAfterMs != null) {
-        priceRetryAfterMs =
-          priceRetryAfterMs === null
-            ? resolved.retryAfterMs
-            : Math.min(priceRetryAfterMs, resolved.retryAfterMs);
-      }
       const numericAmount = Number(balance.amount);
       const valueUsd = quote
         ? roundUsd(numericAmount * quote.priceUsd)
@@ -930,7 +934,83 @@ app.get(
       ),
       pricing: {
         stale: hasStalePrice,
-        retryAfterMs: priceRetryAfterMs,
+        pending: pricingPending,
+        retryAfterMs: pricingPending ? priceRetryAfterMs : null,
+      },
+    });
+  },
+);
+
+app.get(
+  "/api/balances/prices",
+  authenticate,
+  (req: AuthenticatedRequest, res) => {
+    const rawAssets =
+      typeof req.query.assets === "string" ? req.query.assets.trim() : "";
+    if (rawAssets.length > 2_000) {
+      res.status(400).json({ error: "Too many assets to price." });
+      return;
+    }
+    const assets = rawAssets
+      ? rawAssets.split(",").slice(0, 25).map((asset) => asset.trim())
+      : [];
+    const requested: Array<{
+      asset: string;
+      code: string;
+      issuer: string | null;
+      priceKey: string;
+    }> = [];
+    for (const asset of assets) {
+      if (!asset) continue;
+      let code: string;
+      let issuer: string | null = null;
+      if (asset === "XLM") {
+        code = "XLM";
+      } else {
+        const separator = asset.indexOf(":");
+        if (separator <= 0) continue;
+        code = asset.slice(0, separator).trim();
+        issuer = asset.slice(separator + 1).trim() || null;
+        if (
+          !/^[A-Za-z0-9]{1,12}$/.test(code) ||
+          !issuer ||
+          !/^G[A-Z2-7]{55}$/.test(issuer)
+        ) {
+          continue;
+        }
+      }
+      const priceKey = usdPriceKey(code, issuer);
+      if (!priceKey || !isObservedUsdPriceKey(priceKey)) continue;
+      requested.push({ asset, code, issuer, priceKey });
+    }
+
+    const {
+      quotes,
+      pending,
+      retryAfterMs,
+      hasStale,
+    } = lookupUsdQuotes(requested.map((item) => item.priceKey));
+    const priceQuotes: Record<
+      string,
+      { priceUsd: number | null; change24h: number | null; stale: boolean }
+    > = {};
+    for (const item of requested) {
+      const resolved = quotes.get(item.priceKey);
+      const quote =
+        resolved?.quote ?? stablecoinUsdFallback(item.code, item.issuer);
+      priceQuotes[item.asset] = {
+        priceUsd: quote?.priceUsd ?? null,
+        change24h: quote?.change24h ?? null,
+        stale: resolved?.stale ?? false,
+      };
+    }
+
+    res.json({
+      quotes: priceQuotes,
+      pricing: {
+        stale: hasStale,
+        pending,
+        retryAfterMs: pending ? retryAfterMs : null,
       },
     });
   },
@@ -1782,6 +1862,7 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 await initializeDatabase();
 startIndexer();
+startUsdQuotePrewarm();
 setInterval(() => {
   void pruneExpiredProofs().catch(() => undefined);
 }, 5 * 60_000).unref();

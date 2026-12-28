@@ -12,6 +12,18 @@ export type UsdQuoteResolution = {
   retryAfterMs: number | null;
 };
 
+export type UsdQuoteSnapshot = {
+  quotes: Map<string, UsdQuoteResolution>;
+  refreshKeys: string[];
+};
+
+export type UsdQuoteLookup = {
+  quotes: Map<string, UsdQuoteResolution>;
+  pending: boolean;
+  retryAfterMs: number | null;
+  hasStale: boolean;
+};
+
 type QuoteCacheEntry = {
   quote: UsdQuote | null;
   fetchedAt: number;
@@ -26,12 +38,17 @@ type QuoteRequestResult = {
 };
 
 const CACHE_TTL_MS = 2 * 60_000;
+const PREWARM_INTERVAL_MS = CACHE_TTL_MS + 10_000;
+const QUOTE_REFRESH_RETRY_MS = 1_500;
 const RETRY_BASE_MS = 8_000;
 const RETRY_MAX_MS = 60_000;
 const RETRY_AFTER_MAX_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
+const MAX_OBSERVED_PRICE_KEYS = 1_000;
 const quoteCache = new Map<string, QuoteCacheEntry>();
 const inFlightRequests = new Map<string, Promise<QuoteRequestResult>>();
+const observedPriceKeys = new Set<string>();
+let prewarmTimer: NodeJS.Timeout | null = null;
 
 function retryDelayMs(failures: number): number {
   return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
@@ -158,6 +175,137 @@ function cachedResolution(
   }
   if (elapsed >= CACHE_TTL_MS) return null;
   return { quote: entry.quote, stale: entry.stale, retryAfterMs: null };
+}
+
+export function peekUsdQuotes(keys: string[]): UsdQuoteSnapshot {
+  const unique = Array.from(new Set(keys.filter(Boolean)));
+  const quotes = new Map<string, UsdQuoteResolution>();
+  const refreshKeys: string[] = [];
+  const now = Date.now();
+
+  for (const key of unique) {
+    const entry = quoteCache.get(key);
+    if (!entry) {
+      refreshKeys.push(key);
+      continue;
+    }
+    const elapsed = now - entry.fetchedAt;
+    if (entry.failures > 0) {
+      const cooldown = Math.max(retryDelayMs(entry.failures), entry.cooldownMs);
+      if (elapsed < cooldown) {
+        quotes.set(key, {
+          quote: entry.quote,
+          stale: entry.stale,
+          retryAfterMs: cooldown - elapsed,
+        });
+      } else {
+        quotes.set(key, {
+          quote: entry.quote,
+          stale: entry.quote !== null,
+          retryAfterMs: null,
+        });
+        refreshKeys.push(key);
+      }
+      continue;
+    }
+    if (elapsed >= CACHE_TTL_MS) {
+      quotes.set(key, {
+        quote: entry.quote,
+        stale: entry.quote !== null,
+        retryAfterMs: null,
+      });
+      refreshKeys.push(key);
+      continue;
+    }
+    quotes.set(key, {
+      quote: entry.quote,
+      stale: entry.stale,
+      retryAfterMs: null,
+    });
+  }
+
+  return { quotes, refreshKeys };
+}
+
+export function refreshUsdQuotes(keys: string[]): void {
+  if (!keys.length) return;
+  void getUsdQuotes(keys).catch((error) => {
+    console.warn(
+      "CoinGecko quote refresh failed:",
+      error instanceof Error ? error.name : "unknown error",
+    );
+  });
+}
+
+export function rememberUsdPriceKeys(keys: string[]): void {
+  for (const key of keys) {
+    if (!key || observedPriceKeys.has(key)) continue;
+    if (observedPriceKeys.size >= MAX_OBSERVED_PRICE_KEYS) {
+      const oldest = observedPriceKeys.values().next().value;
+      if (oldest !== undefined) observedPriceKeys.delete(oldest);
+    }
+    observedPriceKeys.add(key);
+  }
+}
+
+export function isObservedUsdPriceKey(key: string): boolean {
+  return observedPriceKeys.has(key);
+}
+
+export function lookupUsdQuotes(keys: string[]): UsdQuoteLookup {
+  const unique = Array.from(new Set(keys.filter(Boolean)));
+  const { quotes, refreshKeys } = peekUsdQuotes(unique);
+  if (refreshKeys.length) refreshUsdQuotes(refreshKeys);
+
+  let pending = refreshKeys.length > 0;
+  let retryAfterMs: number | null = refreshKeys.length
+    ? QUOTE_REFRESH_RETRY_MS
+    : null;
+  let hasStale = false;
+
+  for (const key of unique) {
+    const resolved = quotes.get(key);
+    if (resolved?.stale) hasStale = true;
+    if (resolved?.retryAfterMs != null) {
+      pending = true;
+      retryAfterMs =
+        retryAfterMs === null
+          ? resolved.retryAfterMs
+          : Math.min(retryAfterMs, resolved.retryAfterMs);
+    }
+  }
+
+  return {
+    quotes,
+    pending,
+    retryAfterMs: pending
+      ? (retryAfterMs ?? QUOTE_REFRESH_RETRY_MS)
+      : null,
+    hasStale,
+  };
+}
+
+export function startUsdQuotePrewarm(): void {
+  if (prewarmTimer) return;
+  const keys = new Set<string>();
+  const xlmKey = usdPriceKey("XLM", null);
+  if (xlmKey) keys.add(xlmKey);
+  for (const [code, issuers] of Object.entries(KNOWN_STABLECOINS)) {
+    for (const issuer of issuers) {
+      const key = usdPriceKey(code, issuer);
+      if (key) keys.add(key);
+    }
+  }
+  if (!keys.size) return;
+
+  const priceKeys = Array.from(keys);
+  const warm = () => {
+    const { refreshKeys } = peekUsdQuotes(priceKeys);
+    if (refreshKeys.length) refreshUsdQuotes(refreshKeys);
+  };
+  warm();
+  prewarmTimer = setInterval(warm, PREWARM_INTERVAL_MS);
+  prewarmTimer.unref();
 }
 
 export async function getUsdQuotes(

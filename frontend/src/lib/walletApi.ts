@@ -22,6 +22,7 @@ export type WalletBalance = {
 
 export type WalletPricingMeta = {
   stale: boolean;
+  pending?: boolean;
   retryAfterMs: number | null;
 };
 
@@ -33,6 +34,17 @@ export type WalletBalances = {
   hasUnpricedBalances: boolean;
   nativeReserve?: string;
   pricing?: WalletPricingMeta;
+};
+
+export type WalletPriceQuote = {
+  priceUsd: number | null;
+  change24h: number | null;
+  stale: boolean;
+};
+
+export type WalletPriceQuotes = {
+  quotes: Record<string, WalletPriceQuote>;
+  pricing: WalletPricingMeta;
 };
 
 export type InboxDeposit = {
@@ -272,6 +284,13 @@ export const getWalletBalances = (
 ) =>
   request<WalletBalances>(
     `/balances${options?.includePrices === false ? '?prices=0' : ''}`,
+    token,
+  );
+export const getWalletPrices = (token: string, assets: string[]) =>
+  request<WalletPriceQuotes>(
+    `/balances/prices${
+      assets.length ? `?assets=${encodeURIComponent(assets.join(','))}` : ''
+    }`,
     token,
   );
 export const getWalletInbox = (
