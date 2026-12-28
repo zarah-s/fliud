@@ -3450,6 +3450,10 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.amount-meta-label-short {
+  display: none;
+}
+
 .field-warning {
   display: flex;
   align-items: flex-start;
@@ -6496,7 +6500,7 @@ select:focus-visible {
     gap: 5px;
   }
 
-  .send-view .field-meta,
+  .send-view .field-meta:not(.amount-field-meta),
   .send-view .form-note,
   .send-view .fee-note,
   .send-view .recipient-preview-loading,
@@ -6560,6 +6564,43 @@ select:focus-visible {
   .send-view .amount-field input {
     font-size: 18px;
     letter-spacing: -0.02em;
+  }
+
+  .send-view .amount-field-meta {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 2px 8px;
+    font-size: 9.5px;
+    line-height: 1.35;
+  }
+
+  .send-view .amount-field-meta > span {
+    overflow-wrap: normal;
+  }
+
+  .send-view .amount-meta-usd {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .send-view .amount-meta-available {
+    flex: 0 1 auto;
+    margin-left: auto;
+    text-align: right;
+  }
+
+  .send-view .amount-meta-label-full {
+    display: none;
+  }
+
+  .send-view .amount-meta-label-short {
+    display: inline;
   }
 
   .send-view .recipient-field {

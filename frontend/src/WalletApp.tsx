@@ -14,7 +14,7 @@ import {
   useUser,
 } from '@privy-io/react-auth';
 import { useCreateWallet, useSignRawHash } from '@privy-io/react-auth/extended-chains';
-import { Asset, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Asset, Keypair, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import type { Transaction } from '@stellar/stellar-sdk';
 import { config, vaultIdForType } from './config';
 import { TokenLogo } from './components/TokenLogo';
@@ -35,6 +35,13 @@ import type {
 } from './lib/documents';
 import { decodeQrImageFile, makeQrDataUrl } from './lib/qr';
 import {
+  formatFriendlyDate,
+  formatFriendlyDateTime,
+  formatFriendlyDateTimeFromSeconds,
+  formatFriendlyTime,
+  parseUnixSeconds,
+} from './lib/dates';
+import {
   buildPaymentLink,
   clearPendingPaymentLink,
   parsePaymentUrl,
@@ -52,16 +59,19 @@ import {
 import type { IdentityTypeName } from './lib/types';
 import {
   assetContractId,
+  base64FromBytes,
   buildChangeTrustTransactionXdr,
   buildClaimAllArgs,
   buildClaimArgs,
   buildFundArgs,
   buildPaymentTransactionXdr,
   buildRefundArgs,
+  bytesFromBase64,
   ensureAccountForTransaction,
   explorerTxUrl,
   feeForAmount,
   formatAmount,
+  fromHex,
   getMissingTrustlines,
   getUnsupportedFeeRecipientTokens,
   grossForNetAmount,
@@ -188,7 +198,7 @@ type Section = (typeof NAV_ITEMS)[number]['id'];
 
 function readStoredSection(): Section {
   try {
-    const stored = localStorage.getItem(SECTION_STORAGE_KEY);
+    const stored = sessionStorage.getItem(SECTION_STORAGE_KEY);
     if (stored && NAV_ITEMS.some((item) => item.id === stored)) {
       return stored as Section;
     }
@@ -200,7 +210,7 @@ function readStoredSection(): Section {
 
 function writeStoredSection(section: Section) {
   try {
-    localStorage.setItem(SECTION_STORAGE_KEY, section);
+    sessionStorage.setItem(SECTION_STORAGE_KEY, section);
   } catch {
     // Navigation still works in memory when storage is unavailable.
   }
@@ -208,7 +218,7 @@ function writeStoredSection(section: Section) {
 
 function clearStoredSection() {
   try {
-    localStorage.removeItem(SECTION_STORAGE_KEY);
+    sessionStorage.removeItem(SECTION_STORAGE_KEY);
   } catch {
     // Ignore storage failures.
   }
@@ -1551,13 +1561,7 @@ function refundWindowSecondsFor(
 }
 
 function formatExpiryDate(date: Date) {
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date);
+  return formatFriendlyDateTime(date);
 }
 
 function groupClaimFees(deposits: InboxDeposit[], feeBps: number) {
@@ -1606,16 +1610,11 @@ function formatUnits(raw: string, decimals: number | null | undefined) {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
-function formatDepositDate(fundedAt: string) {
-  const seconds = Number(fundedAt);
-  if (!Number.isFinite(seconds)) return '';
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(seconds * 1000));
+function formatReceiptDateTime(fundedAt: string) {
+  return formatFriendlyDateTimeFromSeconds(fundedAt, {
+    relative: false,
+    year: 'always',
+  });
 }
 
 function formatTokenAmount(raw: string) {
@@ -2034,7 +2033,7 @@ function buildSendReceipt(data: SendSuccess): ReceiptData {
   lines.push({ label: 'Total paid', value: `${data.total} ${data.symbol}` });
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
+    value: formatReceiptDateTime(String(Math.floor(Date.now() / 1000))) || 'N/A',
   });
   lines.push({ label: 'Status', value: isWallet ? 'Completed' : 'Sent' });
   lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
@@ -2073,7 +2072,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
     }
     lines.push({
       label: 'Date & time',
-      value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
+      value: formatReceiptDateTime(String(Math.floor(Date.now() / 1000))) || 'N/A',
     });
     lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
     return {
@@ -2108,7 +2107,7 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
   }
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(String(Math.floor(Date.now() / 1000))) || 'N/A',
+    value: formatReceiptDateTime(String(Math.floor(Date.now() / 1000))) || 'N/A',
   });
   lines.push({ label: 'Transaction hash', value: data.txHash, mono: true });
   return {
@@ -2218,7 +2217,7 @@ function buildActivityReceipt(
   }
   lines.push({
     label: 'Date & time',
-    value: formatDepositDate(item.funded_at) || 'N/A',
+    value: formatReceiptDateTime(item.funded_at) || 'N/A',
   });
   lines.push({ label: 'Status', value: activityStatus(item, walletAddress) });
   lines.push({ label: 'Transaction hash', value: txHash, mono: true });
@@ -2381,9 +2380,14 @@ type WalletCache = {
   sentCredentials: Record<string, StoredCredential>;
   lastIdentityType?: IdentityTypeName;
   beneficiaries: Beneficiary[];
+  confirmedRecipients: string[];
 };
 
-const WALLET_CACHE_KEY = 'fliud-wallet-cache-v1';
+const WALLET_CACHE_KEY = 'fliud-wallet-cache-v2';
+const LEGACY_WALLET_CACHE_KEY = 'fliud-wallet-cache-v1';
+const WALLET_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const LEGACY_CONFIRMED_RECIPIENTS_KEY = 'fliud-confirmed-recipients-v1';
+const SENT_CREDENTIAL_CACHE_LIMIT = 500;
 
 function isIdentityTypeName(value: unknown): value is IdentityTypeName {
   return (
@@ -2405,7 +2409,6 @@ function beneficiaryIdentityKey(identity: BeneficiaryIdentity) {
   return `${normalized.type}:${normalized.value}`;
 }
 
-const RECIPIENT_CONFIRMATIONS_KEY = 'fliud-confirmed-recipients-v1';
 const RECIPIENT_CONFIRMATIONS_LIMIT = 200;
 
 function recipientConfirmationKey(type: IdentityTypeName, value: string) {
@@ -2414,29 +2417,18 @@ function recipientConfirmationKey(type: IdentityTypeName, value: string) {
   );
 }
 
-function readRecipientConfirmations(): string[] {
-  try {
-    const raw = localStorage.getItem(RECIPIENT_CONFIRMATIONS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
-      .slice(-RECIPIENT_CONFIRMATIONS_LIMIT);
-  } catch {
-    return [];
+function sanitizeRecipientConfirmations(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
   }
-}
-
-function writeRecipientConfirmations(keys: string[]) {
-  try {
-    localStorage.setItem(
-      RECIPIENT_CONFIRMATIONS_KEY,
-      JSON.stringify(keys.slice(-RECIPIENT_CONFIRMATIONS_LIMIT)),
-    );
-  } catch {
-    // Confirmations stay in memory when storage is unavailable.
-  }
+  return result.slice(-RECIPIENT_CONFIRMATIONS_LIMIT);
 }
 
 function beneficiaryContainsIdentity(beneficiary: Beneficiary, identity: BeneficiaryIdentity) {
@@ -2531,6 +2523,8 @@ type RecentRecipient = {
   updatedAt: number;
 };
 
+const RECENT_RECIPIENTS_LIMIT = 12;
+
 type RecipientSuggestion = {
   key: string;
   identity: BeneficiaryIdentity;
@@ -2538,6 +2532,52 @@ type RecipientSuggestion = {
   score: number;
   updatedAt: number;
 };
+
+function sanitizeRecentRecipients(value: unknown): RecentRecipient[] {
+  if (!Array.isArray(value)) return [];
+  const byKey = new Map<string, RecentRecipient>();
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      !isIdentityTypeName(item.type) ||
+      typeof item.value !== 'string'
+    ) {
+      continue;
+    }
+    const normalized = normalizeBeneficiaryIdentity({
+      type: item.type,
+      value: item.value,
+    });
+    if (!normalized.value) continue;
+    if (
+      normalized.type === 'wallet' &&
+      !isValidStellarPublicKey(normalized.value)
+    ) {
+      continue;
+    }
+    const rawUpdatedAt = Number(item.updatedAt);
+    const updatedAt =
+      Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : 0;
+    const key = beneficiaryIdentityKey(normalized);
+    const existing = byKey.get(key);
+    if (!existing || updatedAt > existing.updatedAt) {
+      byKey.set(key, {
+        type: normalized.type,
+        value: normalized.value,
+        updatedAt,
+      });
+    }
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, RECENT_RECIPIENTS_LIMIT);
+}
+
+function mergeRecentRecipients(
+  ...lists: RecentRecipient[][]
+): RecentRecipient[] {
+  return sanitizeRecentRecipients(lists.flat());
+}
 
 function recentRecipientsFromActivity(
   activity: WalletActivity[],
@@ -2574,7 +2614,7 @@ function recentRecipientsFromActivity(
       value: identity.value,
       updatedAt: Number.isFinite(fundedAt) ? fundedAt * 1000 : 0,
     });
-    if (result.length >= 12) break;
+    if (result.length >= RECENT_RECIPIENTS_LIMIT) break;
   }
   return result;
 }
@@ -2722,6 +2762,246 @@ function sanitizeBeneficiaries(value: unknown): Beneficiary[] {
   return result;
 }
 
+const BENEFICIARY_VAULT_STORAGE_PREFIX = 'fliud-beneficiary-vault-v1';
+const BENEFICIARY_VAULT_VERSION = 1 as const;
+const BENEFICIARY_VAULT_SLOT_CONTEXT = 'fliud:beneficiary-vault-slot:v1';
+const BENEFICIARY_VAULT_KEY_CONTEXT = 'fliud:beneficiary-vault-key:v1';
+const BENEFICIARY_VAULT_AAD_CONTEXT = 'fliud:beneficiary-vault-aad:v1';
+const BENEFICIARY_VAULT_INFO = 'fliud-beneficiary-vault-v1';
+const BENEFICIARY_VAULT_SALT_BYTES = 32;
+const BENEFICIARY_VAULT_IV_BYTES = 12;
+
+type EncryptedBeneficiaryVault = {
+  version: 1;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+};
+
+type BeneficiaryVaultPayload = {
+  version: 1;
+  beneficiaries: Beneficiary[];
+  recentRecipients: RecentRecipient[];
+};
+
+type BeneficiaryVaultData = {
+  beneficiaries: Beneficiary[];
+  recentRecipients: RecentRecipient[];
+};
+
+type BeneficiaryVaultSession = {
+  identity: string;
+  slot: string;
+  salt: Uint8Array;
+  key: CryptoKey;
+};
+
+function beneficiaryVaultIdentity(address: string, network: string) {
+  return `${network}:${address}`;
+}
+
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(value),
+  );
+  return new Uint8Array(digest);
+}
+
+async function beneficiaryVaultSlot(address: string, network: string) {
+  return toHex(
+    await sha256Bytes(
+      `${BENEFICIARY_VAULT_SLOT_CONTEXT}|${network}|${address}`,
+    ),
+  );
+}
+
+async function beneficiaryVaultKeyHash(address: string, network: string) {
+  return sha256Bytes(
+    `${BENEFICIARY_VAULT_KEY_CONTEXT}|${network}|${address}`,
+  );
+}
+
+function beneficiaryVaultStorageKey(slot: string) {
+  return `${BENEFICIARY_VAULT_STORAGE_PREFIX}:${slot}`;
+}
+
+function beneficiaryVaultAad(address: string, network: string) {
+  return new TextEncoder().encode(
+    `${BENEFICIARY_VAULT_AAD_CONTEXT}|${BENEFICIARY_VAULT_VERSION}|${network}|${address}`,
+  );
+}
+
+function sanitizeBeneficiaryVaultEnvelope(
+  value: unknown,
+): EncryptedBeneficiaryVault | null {
+  if (!isRecord(value) || value.version !== BENEFICIARY_VAULT_VERSION) return null;
+  if (
+    typeof value.salt !== 'string' ||
+    typeof value.iv !== 'string' ||
+    typeof value.ciphertext !== 'string'
+  ) {
+    return null;
+  }
+  try {
+    if (bytesFromBase64(value.salt).length !== BENEFICIARY_VAULT_SALT_BYTES) {
+      return null;
+    }
+    if (bytesFromBase64(value.iv).length !== BENEFICIARY_VAULT_IV_BYTES) {
+      return null;
+    }
+    if (bytesFromBase64(value.ciphertext).length < 17) return null;
+  } catch {
+    return null;
+  }
+  return {
+    version: BENEFICIARY_VAULT_VERSION,
+    salt: value.salt,
+    iv: value.iv,
+    ciphertext: value.ciphertext,
+  };
+}
+
+function readBeneficiaryVaultEnvelope(slot: string): EncryptedBeneficiaryVault | null {
+  try {
+    const raw = localStorage.getItem(beneficiaryVaultStorageKey(slot));
+    if (!raw) return null;
+    return sanitizeBeneficiaryVaultEnvelope(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function writeBeneficiaryVaultEnvelope(
+  slot: string,
+  envelope: EncryptedBeneficiaryVault,
+) {
+  try {
+    localStorage.setItem(
+      beneficiaryVaultStorageKey(slot),
+      JSON.stringify(envelope),
+    );
+  } catch {
+    // Private browsing or storage quotas can reject writes; session cache remains.
+  }
+}
+
+function removeBeneficiaryVaultEnvelope(slot: string) {
+  try {
+    localStorage.removeItem(beneficiaryVaultStorageKey(slot));
+  } catch {
+    // Ignore storage access failures.
+  }
+}
+
+async function signBeneficiaryVaultKey(
+  signRawHash: ReturnType<typeof useSignRawHash>['signRawHash'],
+  address: string,
+  network: string,
+) {
+  const keyHash = await beneficiaryVaultKeyHash(address, network);
+  const result = await signRawHash({
+    address,
+    chainType: 'stellar',
+    hash: `0x${toHex(keyHash)}`,
+  });
+  const signature = fromHex(result.signature);
+  if (signature.length !== 64) {
+    throw new Error('Unexpected beneficiary vault signature.');
+  }
+  const keypair = Keypair.fromPublicKey(address);
+  if (!keypair.verify(Buffer.from(keyHash), Buffer.from(signature))) {
+    throw new Error('Beneficiary vault signature could not be verified.');
+  }
+  return signature;
+}
+
+function cryptoBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy;
+}
+
+async function deriveBeneficiaryVaultKey(
+  signature: Uint8Array,
+  salt: Uint8Array,
+) {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    cryptoBytes(signature),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: cryptoBytes(salt),
+      info: cryptoBytes(new TextEncoder().encode(BENEFICIARY_VAULT_INFO)),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function encryptBeneficiaryVault(
+  key: CryptoKey,
+  salt: Uint8Array,
+  address: string,
+  network: string,
+  data: BeneficiaryVaultData,
+): Promise<EncryptedBeneficiaryVault> {
+  const iv = crypto.getRandomValues(new Uint8Array(BENEFICIARY_VAULT_IV_BYTES));
+  const payload: BeneficiaryVaultPayload = {
+    version: BENEFICIARY_VAULT_VERSION,
+    beneficiaries: sanitizeBeneficiaries(data.beneficiaries),
+    recentRecipients: sanitizeRecentRecipients(data.recentRecipients),
+  };
+  const ciphertext = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: cryptoBytes(beneficiaryVaultAad(address, network)),
+    },
+    key,
+    cryptoBytes(new TextEncoder().encode(JSON.stringify(payload))),
+  );
+  return {
+    version: BENEFICIARY_VAULT_VERSION,
+    salt: base64FromBytes(salt),
+    iv: base64FromBytes(iv),
+    ciphertext: base64FromBytes(new Uint8Array(ciphertext)),
+  };
+}
+
+async function decryptBeneficiaryVault(
+  key: CryptoKey,
+  envelope: EncryptedBeneficiaryVault,
+  address: string,
+  network: string,
+): Promise<BeneficiaryVaultData> {
+  const plaintext = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: cryptoBytes(bytesFromBase64(envelope.iv)),
+      additionalData: cryptoBytes(beneficiaryVaultAad(address, network)),
+    },
+    key,
+    cryptoBytes(bytesFromBase64(envelope.ciphertext)),
+  );
+  const parsed = JSON.parse(new TextDecoder().decode(plaintext)) as unknown;
+  if (!isRecord(parsed) || parsed.version !== BENEFICIARY_VAULT_VERSION) {
+    throw new Error('Unsupported beneficiary vault.');
+  }
+  return {
+    beneficiaries: sanitizeBeneficiaries(parsed.beneficiaries),
+    recentRecipients: sanitizeRecentRecipients(parsed.recentRecipients),
+  };
+}
+
 function newBeneficiaryId() {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   return `beneficiary-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2789,15 +3069,46 @@ function saveBeneficiaryIdentity(
     .filter((item): item is Beneficiary => item !== null);
 }
 
+function sanitizeSentCredentials(value: unknown): Record<string, StoredCredential> {
+  if (!isRecord(value)) return {};
+  const result: Record<string, StoredCredential> = {};
+  let count = 0;
+  for (const [key, raw] of Object.entries(value)) {
+    if (count >= SENT_CREDENTIAL_CACHE_LIMIT) break;
+    if (!key || !isRecord(raw) || !isIdentityTypeName(raw.type)) continue;
+    if (typeof raw.value !== 'string') continue;
+    const normalized = normalizeBeneficiaryIdentity({
+      type: raw.type,
+      value: raw.value,
+    });
+    if (!normalized.value) continue;
+    result[key] = normalized;
+    count += 1;
+  }
+  return result;
+}
+
 function readWalletCache(
   address: string,
   network: string,
 ): WalletCache | null {
   try {
-    const raw = localStorage.getItem(WALLET_CACHE_KEY);
+    const raw = sessionStorage.getItem(WALLET_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<WalletCache>;
-    if (parsed.address !== address || parsed.network !== network) return null;
+    const updatedAt = Number(parsed.updatedAt);
+    if (
+      !isRecord(parsed) ||
+      parsed.address !== address ||
+      parsed.network !== network ||
+      !Number.isFinite(updatedAt) ||
+      updatedAt <= 0 ||
+      updatedAt > Date.now() + 60_000 ||
+      Date.now() - updatedAt > WALLET_CACHE_TTL_MS
+    ) {
+      clearWalletCache();
+      return null;
+    }
     const inboxFilter: InboxFilter | undefined =
       parsed.inboxFilter === 'unclaimed' ||
       parsed.inboxFilter === 'window-ended' ||
@@ -2807,7 +3118,7 @@ function readWalletCache(
     return {
       address,
       network,
-      updatedAt: Number(parsed.updatedAt) || Date.now(),
+      updatedAt,
       balances: parsed.balances ?? null,
       inbox: normalizeWalletInbox(parsed.inbox),
       inboxFilter,
@@ -2820,20 +3131,24 @@ function readWalletCache(
       activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       activitySynced: Boolean(parsed.activitySynced),
       feePolicy: parsed.feePolicy ?? null,
-      sentCredentials: parsed.sentCredentials ?? {},
+      sentCredentials: sanitizeSentCredentials(parsed.sentCredentials),
       lastIdentityType: isIdentityTypeName(parsed.lastIdentityType)
         ? parsed.lastIdentityType
         : undefined,
       beneficiaries: sanitizeBeneficiaries(parsed.beneficiaries),
+      confirmedRecipients: sanitizeRecipientConfirmations(
+        parsed.confirmedRecipients,
+      ),
     };
   } catch {
+    clearWalletCache();
     return null;
   }
 }
 
 function writeWalletCache(cache: WalletCache) {
   try {
-    localStorage.setItem(WALLET_CACHE_KEY, JSON.stringify(cache));
+    sessionStorage.setItem(WALLET_CACHE_KEY, JSON.stringify(cache));
   } catch {
     // Private browsing or storage quotas can reject writes; cached UI is best-effort.
   }
@@ -2841,7 +3156,9 @@ function writeWalletCache(cache: WalletCache) {
 
 function clearWalletCache() {
   try {
-    localStorage.removeItem(WALLET_CACHE_KEY);
+    sessionStorage.removeItem(WALLET_CACHE_KEY);
+    localStorage.removeItem(LEGACY_WALLET_CACHE_KEY);
+    localStorage.removeItem(LEGACY_CONFIRMED_RECIPIENTS_KEY);
   } catch {
     // Ignore storage access failures.
   }
@@ -2866,43 +3183,20 @@ function dayKey(date: Date) {
 }
 
 function formatActivityDayLabel(date: Date) {
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const dateStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const diffDays = Math.round((todayStart - dateStart) / 86_400_000);
-  if (diffDays === 0) return 'Today';
-  if (diffDays === 1) return 'Yesterday';
-  return new Intl.DateTimeFormat(undefined, {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
-  }).format(date);
+  return formatFriendlyDate(date, { weekday: true });
 }
 
 function formatActivityDayDate(date: Date) {
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric',
-  }).format(date);
+  return formatFriendlyDate(date, { relative: false, year: 'always' });
 }
 
 function formatActivityTime(fundedAt: string) {
-  const date = activityDate(fundedAt);
-  if (!date) return '';
-  return new Intl.DateTimeFormat(undefined, {
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date);
+  const date = parseUnixSeconds(fundedAt);
+  return date ? formatFriendlyTime(date) : '';
 }
 
 function formatActivityWhen(fundedAt: string) {
-  const date = activityDate(fundedAt);
-  if (!date) return '';
-  const day = formatActivityDayLabel(date);
-  const time = formatActivityTime(fundedAt);
-  return time ? `${day}, ${time}` : day;
+  return formatFriendlyDateTimeFromSeconds(fundedAt);
 }
 
 function groupActivitiesByDay(items: WalletActivity[]): ActivityDayGroup[] {
@@ -3137,12 +3431,12 @@ function ActivityDetail({
         </div>
         <div className="activity-detail-item">
           <span>Date &amp; time</span>
-          <strong>{formatDepositDate(item.funded_at) || 'N/A'}</strong>
+          <strong>{formatFriendlyDateTimeFromSeconds(item.funded_at) || 'N/A'}</strong>
         </div>
         {deadline ? (
           <div className="activity-detail-item">
             <span>Refund window ends</span>
-            <strong>{formatDepositDate(String(deadline))}</strong>
+            <strong>{formatFriendlyDateTimeFromSeconds(String(deadline)) || 'N/A'}</strong>
           </div>
         ) : null}
         <div className="activity-detail-item">
@@ -3930,6 +4224,10 @@ export function WalletApp({
   const [sendIdentityValue, setSendIdentityValue] = useState('');
   const [sendIdentityTouched, setSendIdentityTouched] = useState(false);
   const [beneficiaries, setBeneficiaries] = useState<Beneficiary[]>([]);
+  const [vaultRecentRecipients, setVaultRecentRecipients] = useState<
+    RecentRecipient[]
+  >([]);
+  const [beneficiaryVaultReadyFor, setBeneficiaryVaultReadyFor] = useState<string | null>(null);
   const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<string | null>(null);
   const [beneficiaryMenuOpen, setBeneficiaryMenuOpen] = useState(false);
   const [beneficiarySuggestionsOpen, setBeneficiarySuggestionsOpen] = useState(false);
@@ -3954,9 +4252,7 @@ export function WalletApp({
   const [sendHoldProgress, setSendHoldProgress] = useState(0);
   const [recipientPreview, setRecipientPreview] = useState<RecipientPreview | null>(null);
   const [recipientPreviewLoading, setRecipientPreviewLoading] = useState(false);
-  const [confirmedRecipientKeys, setConfirmedRecipientKeys] = useState<string[]>(
-    () => readRecipientConfirmations(),
-  );
+  const [confirmedRecipientKeys, setConfirmedRecipientKeys] = useState<string[]>([]);
   const [sentCredentials, setSentCredentials] = useState<Record<string, StoredCredential>>({});
   const [linkedIdentityHashes, setLinkedIdentityHashes] = useState<Map<string, StoredCredential>>(new Map());
   const [claimingId, setClaimingId] = useState<string | null>(null);
@@ -4053,6 +4349,15 @@ export function WalletApp({
   const sendHoldTimeout = useRef<number | null>(null);
   const sendHoldStartedAt = useRef<number | null>(null);
   const cacheHydratedFor = useRef<string | null>(null);
+  const beneficiaryVaultHydratedFor = useRef<string | null>(null);
+  const beneficiaryVaultRef = useRef<BeneficiaryVaultSession | null>(null);
+  const beneficiaryVaultKeyPromiseRef = useRef<{
+    identity: string;
+    promise: Promise<BeneficiaryVaultSession>;
+  } | null>(null);
+  const beneficiaryVaultWriteSeq = useRef(0);
+  const beneficiaryVaultEpoch = useRef(0);
+  const beneficiaryVaultSnapshot = useRef<string | null>(null);
   const appliedPaymentLink = useRef(false);
   const appliedLaunchSection = useRef(false);
   const autoAuthPaymentLinkAttempted = useRef(false);
@@ -4532,6 +4837,14 @@ export function WalletApp({
     setSendIdentityValue('');
     setSendIdentityTouched(false);
     setBeneficiaries([]);
+    setVaultRecentRecipients([]);
+    beneficiaryVaultEpoch.current += 1;
+    beneficiaryVaultRef.current = null;
+    beneficiaryVaultKeyPromiseRef.current = null;
+    beneficiaryVaultWriteSeq.current += 1;
+    beneficiaryVaultSnapshot.current = null;
+    beneficiaryVaultHydratedFor.current = null;
+    setBeneficiaryVaultReadyFor(null);
     setSelectedBeneficiaryId(null);
     setBeneficiaryMenuOpen(false);
     setBeneficiarySuggestionsOpen(false);
@@ -4546,8 +4859,11 @@ export function WalletApp({
     setSendAdvancedOpen(false);
     setRecipientPreview(null);
     setRecipientPreviewLoading(false);
+    setConfirmedRecipientKeys([]);
     setSentCredentials({});
     setLinkedIdentityHashes(new Map());
+    setSection('home');
+    clearStoredSection();
     autoAttemptedUser.current = null;
     cacheHydratedFor.current = null;
     trustlinesAttemptedFor.current = null;
@@ -4555,6 +4871,54 @@ export function WalletApp({
     fundingPromptShownFor.current = null;
     inboxCache.current.clear();
     inboxRequestSeq.current += 1;
+  }
+
+  async function ensureBeneficiaryVaultSession(
+    walletAddress: string,
+    network: string,
+    epoch: number,
+  ): Promise<BeneficiaryVaultSession> {
+    const identity = beneficiaryVaultIdentity(walletAddress, network);
+    const current = beneficiaryVaultRef.current;
+    if (current?.identity === identity) return current;
+    const pending = beneficiaryVaultKeyPromiseRef.current;
+    if (pending?.identity === identity) return pending.promise;
+    let promise: Promise<BeneficiaryVaultSession>;
+    promise = (async () => {
+      const slot = await beneficiaryVaultSlot(walletAddress, network);
+      const signature = await signBeneficiaryVaultKey(
+        signRawHash,
+        walletAddress,
+        network,
+      );
+      const confirmation = await signBeneficiaryVaultKey(
+        signRawHash,
+        walletAddress,
+        network,
+      );
+      if (
+        signature.length !== confirmation.length ||
+        !signature.every((byte, index) => byte === confirmation[index])
+      ) {
+        throw new Error('Beneficiary vault key signature is not deterministic.');
+      }
+      const salt = crypto.getRandomValues(
+        new Uint8Array(BENEFICIARY_VAULT_SALT_BYTES),
+      );
+      const key = await deriveBeneficiaryVaultKey(signature, salt);
+      if (epoch !== beneficiaryVaultEpoch.current) {
+        throw new Error('Beneficiary vault session expired.');
+      }
+      const session: BeneficiaryVaultSession = { identity, slot, salt, key };
+      beneficiaryVaultRef.current = session;
+      return session;
+    })().finally(() => {
+      if (beneficiaryVaultKeyPromiseRef.current?.promise === promise) {
+        beneficiaryVaultKeyPromiseRef.current = null;
+      }
+    });
+    beneficiaryVaultKeyPromiseRef.current = { identity, promise };
+    return promise;
   }
 
   useEffect(() => {
@@ -4603,6 +4967,8 @@ export function WalletApp({
     const idleLockMs = idleLockMinutes * 60 * 1000;
     if (storedLastActivity !== null && now - storedLastActivity >= idleLockMs) {
       clearLastActivityAt();
+      clearWalletCache();
+      resetWalletState();
       setIdleLocked(true);
       void logout();
     } else {
@@ -4638,6 +5004,8 @@ export function WalletApp({
         return;
       }
       clearLastActivityAt();
+      clearWalletCache();
+      resetWalletState();
       setIdleLocked(true);
       void logout();
     }
@@ -5294,6 +5662,9 @@ export function WalletApp({
       setSendIdentityType(cached.lastIdentityType);
     }
     if (cached.beneficiaries.length) setBeneficiaries(cached.beneficiaries);
+    if (cached.confirmedRecipients.length) {
+      setConfirmedRecipientKeys(cached.confirmedRecipients);
+    }
   }, [authenticated, address]);
 
   useEffect(() => {
@@ -5304,6 +5675,7 @@ export function WalletApp({
       !activity.length &&
       !feePolicy &&
       !beneficiaries.length &&
+      !confirmedRecipientKeys.length &&
       lastSendIdentityType === 'email'
     ) {
       return;
@@ -5329,6 +5701,7 @@ export function WalletApp({
       sentCredentials,
       lastIdentityType: lastSendIdentityType,
       beneficiaries,
+      confirmedRecipients: confirmedRecipientKeys,
     });
   }, [
     ready,
@@ -5351,6 +5724,215 @@ export function WalletApp({
     sentCredentials,
     lastSendIdentityType,
     beneficiaries,
+    confirmedRecipientKeys,
+  ]);
+
+  useEffect(() => {
+    if (
+      !ready ||
+      !authenticated ||
+      !sessionCheckComplete ||
+      idleLocked ||
+      !address ||
+      !fallbackAddress ||
+      address !== fallbackAddress
+    ) {
+      return;
+    }
+    const network = config.stellarNetwork;
+    const identity = beneficiaryVaultIdentity(address, network);
+    if (beneficiaryVaultHydratedFor.current === identity) return;
+    beneficiaryVaultHydratedFor.current = identity;
+    const epoch = beneficiaryVaultEpoch.current;
+    let active = true;
+    let finished = false;
+    void (async () => {
+      try {
+        const slot = await beneficiaryVaultSlot(address, network);
+        if (!active || epoch !== beneficiaryVaultEpoch.current) return;
+        const envelope = readBeneficiaryVaultEnvelope(slot);
+        if (!envelope) {
+          finished = true;
+          setBeneficiaryVaultReadyFor(identity);
+          return;
+        }
+        let signature: Uint8Array | null = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (!active || epoch !== beneficiaryVaultEpoch.current) return;
+          try {
+            signature = await signBeneficiaryVaultKey(
+              signRawHash,
+              address,
+              network,
+            );
+            break;
+          } catch {
+            if (attempt < 2) {
+              await new Promise((resolve) =>
+                window.setTimeout(resolve, 1000 * (attempt + 1)),
+              );
+            }
+          }
+        }
+        if (!signature) {
+          if (active && beneficiaryVaultHydratedFor.current === identity) {
+            beneficiaryVaultHydratedFor.current = null;
+          }
+          return;
+        }
+        if (!active || epoch !== beneficiaryVaultEpoch.current) return;
+        const salt = bytesFromBase64(envelope.salt);
+        const key = await deriveBeneficiaryVaultKey(signature, salt);
+        let restored: BeneficiaryVaultData;
+        try {
+          restored = await decryptBeneficiaryVault(
+            key,
+            envelope,
+            address,
+            network,
+          );
+        } catch {
+          if (!active || epoch !== beneficiaryVaultEpoch.current) return;
+          removeBeneficiaryVaultEnvelope(slot);
+          beneficiaryVaultSnapshot.current = null;
+          finished = true;
+          setBeneficiaryVaultReadyFor(identity);
+          return;
+        }
+        if (!active || epoch !== beneficiaryVaultEpoch.current) return;
+        beneficiaryVaultRef.current = { identity, slot, salt, key };
+        beneficiaryVaultSnapshot.current = JSON.stringify(restored);
+        if (restored.beneficiaries.length) {
+          setBeneficiaries((current) =>
+            current.length ? current : restored.beneficiaries,
+          );
+        }
+        if (restored.recentRecipients.length) {
+          setVaultRecentRecipients((current) =>
+            mergeRecentRecipients(current, restored.recentRecipients),
+          );
+        }
+        if (
+          !restored.beneficiaries.length &&
+          !restored.recentRecipients.length
+        ) {
+          removeBeneficiaryVaultEnvelope(slot);
+        }
+        finished = true;
+        setBeneficiaryVaultReadyFor(identity);
+      } catch {
+        if (active && beneficiaryVaultHydratedFor.current === identity) {
+          beneficiaryVaultHydratedFor.current = null;
+        }
+      }
+    })();
+    return () => {
+      active = false;
+      if (!finished && beneficiaryVaultHydratedFor.current === identity) {
+        beneficiaryVaultHydratedFor.current = null;
+      }
+    };
+  }, [
+    ready,
+    authenticated,
+    sessionCheckComplete,
+    idleLocked,
+    address,
+    fallbackAddress,
+    signRawHash,
+  ]);
+
+  useEffect(() => {
+    if (
+      !ready ||
+      !authenticated ||
+      !sessionCheckComplete ||
+      idleLocked ||
+      !address ||
+      !fallbackAddress ||
+      address !== fallbackAddress
+    ) {
+      return;
+    }
+    const network = config.stellarNetwork;
+    const identity = beneficiaryVaultIdentity(address, network);
+    if (beneficiaryVaultReadyFor !== identity) return;
+    const seq = ++beneficiaryVaultWriteSeq.current;
+    const epoch = beneficiaryVaultEpoch.current;
+    const data: BeneficiaryVaultData = {
+      beneficiaries: sanitizeBeneficiaries(beneficiaries),
+      recentRecipients: mergeRecentRecipients(
+        vaultRecentRecipients,
+        recentRecipientsFromActivity(
+          activity,
+          sentCredentials,
+          linkedIdentityHashes,
+        ),
+      ),
+    };
+    const snapshotKey = JSON.stringify(data);
+    if (beneficiaryVaultSnapshot.current === snapshotKey) return;
+    void (async () => {
+      try {
+        if (!data.beneficiaries.length && !data.recentRecipients.length) {
+          const currentSession = beneficiaryVaultRef.current;
+          const slot =
+            currentSession?.identity === identity
+              ? currentSession.slot
+              : await beneficiaryVaultSlot(address, network);
+          if (
+            seq !== beneficiaryVaultWriteSeq.current ||
+            epoch !== beneficiaryVaultEpoch.current
+          ) {
+            return;
+          }
+          removeBeneficiaryVaultEnvelope(slot);
+          beneficiaryVaultSnapshot.current = snapshotKey;
+          return;
+        }
+        const session = await ensureBeneficiaryVaultSession(
+          address,
+          network,
+          epoch,
+        );
+        if (
+          seq !== beneficiaryVaultWriteSeq.current ||
+          epoch !== beneficiaryVaultEpoch.current
+        ) {
+          return;
+        }
+        const envelope = await encryptBeneficiaryVault(
+          session.key,
+          session.salt,
+          address,
+          network,
+          data,
+        );
+        if (
+          seq !== beneficiaryVaultWriteSeq.current ||
+          epoch !== beneficiaryVaultEpoch.current
+        ) {
+          return;
+        }
+        writeBeneficiaryVaultEnvelope(session.slot, envelope);
+        beneficiaryVaultSnapshot.current = snapshotKey;
+      } catch {
+        // Keep the active session cache; retry on the next vault change.
+      }
+    })();
+  }, [
+    ready,
+    authenticated,
+    sessionCheckComplete,
+    idleLocked,
+    address,
+    fallbackAddress,
+    beneficiaryVaultReadyFor,
+    beneficiaries,
+    vaultRecentRecipients,
+    activity,
+    sentCredentials,
+    linkedIdentityHashes,
   ]);
 
   useEffect(() => {
@@ -6505,11 +7087,9 @@ export function WalletApp({
     if (!recipientPreviewKey) return;
     setConfirmedRecipientKeys((current) => {
       if (current.includes(recipientPreviewKey)) return current;
-      const next = [...current, recipientPreviewKey].slice(
+      return [...current, recipientPreviewKey].slice(
         -RECIPIENT_CONFIRMATIONS_LIMIT,
       );
-      writeRecipientConfirmations(next);
-      return next;
     });
     setSendState('');
   }
@@ -7478,10 +8058,13 @@ export function WalletApp({
       ? "You're sending to your own wallet address. This will be a self-transfer."
       : "You're sending to an identity linked to your account. This will be a self-payment."
     : null;
-  const recentRecipients = recentRecipientsFromActivity(
-    activity,
-    sentCredentials,
-    linkedIdentityHashes,
+  const recentRecipients = mergeRecentRecipients(
+    vaultRecentRecipients,
+    recentRecipientsFromActivity(
+      activity,
+      sentCredentials,
+      linkedIdentityHashes,
+    ),
   );
   const recipientSuggestions =
     beneficiarySuggestionsOpen && trimmedSendIdentityValue && !sending
@@ -8678,7 +9261,7 @@ export function WalletApp({
                         </div>
                         <div className="deposit-bottom">
                           <div className="deposit-meta">
-                            <span>{formatDepositDate(deposit.funded_at)}</span>
+                            <span>{formatFriendlyDateTimeFromSeconds(deposit.funded_at)}</span>
                             <span>
                               {credentialText
                                 ? credentialText
@@ -9469,8 +10052,8 @@ export function WalletApp({
                       ) : null}
                     </div>
                   </div>
-                  <div className="field-meta">
-                    <span>
+                  <div className="field-meta amount-field-meta">
+                    <span className="amount-meta-usd">
                       {sendUsdValue !== null
                         ? `≈ ${formatUsd(sendUsdValue)}`
                         : selectedSendPrice === null && pricesPending
@@ -9479,8 +10062,11 @@ export function WalletApp({
                             : 'Estimating prices…'
                           : 'USD value unavailable'}
                     </span>
-                    <span>
-                      Available to send:{' '}
+                    <span className="amount-meta-available">
+                      <span className="amount-meta-label-full">
+                        Available to send:{' '}
+                      </span>
+                      <span className="amount-meta-label-short">Available: </span>
                       {hideBalances
                         ? HIDDEN_AMOUNT
                         : formatTokenAmount(

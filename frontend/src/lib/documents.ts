@@ -1,5 +1,6 @@
 import type { jsPDF } from 'jspdf';
 import { tokenLogoDataUrl } from '../components/TokenLogo';
+import { formatFriendlyDateTime } from './dates';
 
 async function loadPdfTools() {
   const [{ jsPDF: JsPdf }, { default: autoTable }] = await Promise.all([
@@ -139,13 +140,7 @@ function formatUtcCompact(value: string) {
 }
 
 function formatGenerated(date: Date) {
-  return new Intl.DateTimeFormat('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date);
+  return formatFriendlyDateTime(date, { relative: false, year: 'always' });
 }
 
 function shortHash(value: string, lead = 8, tail = 6) {

@@ -1,4 +1,4 @@
-const CACHE = "fliud-shell-v6";
+const CACHE = "fliud-shell-v7";
 const SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -36,6 +36,7 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
 
   const isAppShell = request.mode === "navigate";
   const isHashedAsset = url.pathname.startsWith("/assets/");

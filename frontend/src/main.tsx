@@ -7,6 +7,9 @@ import './styles/wallet.css';
 
 try {
   window.localStorage.removeItem('fliud-biometric-unlock-v1');
+  window.localStorage.removeItem('fliud-wallet-cache-v1');
+  window.localStorage.removeItem('fliud-confirmed-recipients-v1');
+  window.localStorage.removeItem('fliud-active-section-v1');
 } catch {
   // Storage can be unavailable in restricted browser contexts.
 }
