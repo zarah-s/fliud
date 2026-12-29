@@ -1069,6 +1069,7 @@ function SocialShareButton({
   label = 'Share',
   note = 'Social apps open with the explorer link. Use Share PNG to post the receipt image.',
   disabled = false,
+  iconOnly = false,
 }: {
   title: string;
   text: string;
@@ -1078,6 +1079,7 @@ function SocialShareButton({
   label?: string;
   note?: string;
   disabled?: boolean;
+  iconOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -1132,10 +1134,12 @@ function SocialShareButton({
         onClick={() => setOpen(true)}
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-label={iconOnly ? label : undefined}
+        title={iconOnly ? label : undefined}
         disabled={disabled || flight.activeKey !== null}
       >
-        <Icon name="share" size={14} />
-        {label}
+        <Icon name="share" size={iconOnly ? 17 : 14} />
+        {iconOnly ? null : label}
       </button>
       {open
         ? createPortal(
@@ -1261,18 +1265,29 @@ type AddressCopyIdentity = {
   value: string;
 };
 
+type AddressCopyLinkAction = {
+  type: string;
+  label: string;
+  linked: boolean;
+  onLink: () => void;
+};
+
 function AddressCopyMenu({
   address,
   identities,
   copied,
   onCopy,
   variant,
+  accountLinks,
+  linkingType,
 }: {
   address: string | null | undefined;
   identities: AddressCopyIdentity[];
   copied: string;
   onCopy: (value: string, key: string) => void | Promise<void>;
   variant: 'balance' | 'address-box' | 'profile-address';
+  accountLinks?: AddressCopyLinkAction[];
+  linkingType?: string | null;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -1308,6 +1323,10 @@ function AddressCopyMenu({
     });
   }
 
+  const hasAccountLinks = Boolean(accountLinks?.length);
+  const isBalanceAccounts = variant === 'balance' && hasAccountLinks;
+  const linkBusy = hasAccountLinks && Boolean(linkingType);
+
   function clearCloseTimer() {
     if (closeTimer.current !== null) {
       window.clearTimeout(closeTimer.current);
@@ -1324,6 +1343,7 @@ function AddressCopyMenu({
   }
 
   function scheduleHoverClose() {
+    if (linkBusy) return;
     clearCloseTimer();
     closeTimer.current = window.setTimeout(() => {
       openedByHover.current = false;
@@ -1332,6 +1352,7 @@ function AddressCopyMenu({
   }
 
   function toggleMenu() {
+    if (linkBusy) return;
     clearCloseTimer();
     if (open && openedByHover.current) {
       openedByHover.current = false;
@@ -1350,6 +1371,25 @@ function AddressCopyMenu({
     identityTypes.length > 4 ? identityTypes.slice(0, 3) : identityTypes.slice(0, 4);
   const identityOverflowCount = identityTypes.length - visibleIdentityTypes.length;
 
+  const copiedIdentityTypes = new Set(identityTypes);
+  const unlinkedActions = hasAccountLinks
+    ? (accountLinks ?? []).filter(
+        (item) => !item.linked && !copiedIdentityTypes.has(item.type),
+      )
+    : [];
+  const accountStack = isBalanceAccounts
+    ? [
+        ...(accountLinks ?? []).map((item) => ({
+          type: item.type,
+          linked: item.linked || copiedIdentityTypes.has(item.type),
+        })),
+        ...identityTypes
+          .filter((type) => !(accountLinks ?? []).some((item) => item.type === type))
+          .map((type) => ({ type, linked: true })),
+      ]
+    : [];
+  const busyLinkLabel = accountLinks?.find((item) => item.type === linkingType)?.label;
+
   useEffect(
     () => () => {
       clearCloseTimer();
@@ -1358,7 +1398,13 @@ function AddressCopyMenu({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!linkBusy) return;
+    clearCloseTimer();
+    openedByHover.current = false;
+  }, [linkBusy]);
+
+  useEffect(() => {
+    if (!open || linkBusy) return;
     const closeOnOutsideClick = (event: MouseEvent) => {
       if (
         rootRef.current &&
@@ -1381,7 +1427,7 @@ function AddressCopyMenu({
       document.removeEventListener('mousedown', closeOnOutsideClick);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, [open]);
+  }, [open, linkBusy]);
 
   const containerClass =
     variant === 'balance'
@@ -1405,14 +1451,35 @@ function AddressCopyMenu({
         <button
           type="button"
           className={`balance-address address-copy-trigger${
-            identityTypes.length ? ' balance-social-trigger' : ''
+            accountStack.length || identityTypes.length ? ' balance-social-trigger' : ''
           }`}
           onClick={toggleMenu}
           aria-haspopup="menu"
           aria-expanded={open}
-          title="Copy wallet address or linked username"
+          aria-label={isBalanceAccounts ? 'Accounts and links' : undefined}
+          title={
+            isBalanceAccounts
+              ? 'Copy or link accounts'
+              : 'Copy wallet address or linked username'
+          }
         >
-          {identityTypes.length ? (
+          {accountStack.length ? (
+            <span
+              className="balance-identity-stack balance-identity-stack-all"
+              aria-hidden="true"
+            >
+              {accountStack.map(({ type, linked }) => (
+                <span
+                  className={`balance-identity-icon${
+                    linked ? ' is-linked' : ' is-unlinked'
+                  }`}
+                  key={type}
+                >
+                  <ProviderLogo type={type} size={13} />
+                </span>
+              ))}
+            </span>
+          ) : identityTypes.length ? (
             <span className="balance-identity-stack">
               {visibleIdentityTypes.map((type) => (
                 <span className="balance-identity-icon" key={type}>
@@ -1431,49 +1498,114 @@ function AddressCopyMenu({
           <Icon name="chevron" size={13} />
         </button>
       ) : (
-        <div className={variant === 'profile-address' ? 'profile-address' : 'address-box'}>
+        <button
+          type="button"
+          className={`${variant === 'profile-address' ? 'profile-address' : 'address-box'} address-copy-trigger`}
+          onClick={toggleMenu}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label={hasAccountLinks ? 'Accounts and links' : 'Copy wallet address or linked username'}
+          title={hasAccountLinks ? 'Copy or link accounts' : 'Copy wallet address or linked username'}
+        >
           <code>{address}</code>
-          <button
-            type="button"
-            className={`icon-button address-copy-trigger${
+          <span
+            className={`icon-button address-copy-chevron${
               variant === 'profile-address' ? ' subtle' : ''
             }`}
-            onClick={toggleMenu}
-            aria-haspopup="menu"
-            aria-expanded={open}
-            aria-label="Copy wallet address or linked username"
+            aria-hidden="true"
           >
             <Icon name="chevron" size={variant === 'profile-address' ? 16 : 18} />
-          </button>
-        </div>
+          </span>
+        </button>
       )}
       {open ? (
         <div
-          className="address-copy-popover"
+          className={`address-copy-popover${
+            hasAccountLinks ? ' address-copy-popover-accounts' : ''
+          }${linkBusy ? ' is-busy' : ''}`}
           role="menu"
-          aria-label="Copy wallet address or linked username"
+          aria-label={
+            hasAccountLinks
+              ? 'Accounts and links'
+              : 'Copy wallet address or linked username'
+          }
+          aria-busy={linkBusy || undefined}
         >
-          <span className="address-copy-menu-title">Copy</span>
-          {options.map((option) => (
-            <button
-              key={option.key}
-              type="button"
-              role="menuitem"
-              className={`address-copy-option${
-                option.type === 'wallet' ? ' mono' : ''
-              }`}
-              onClick={() => void onCopy(option.value, option.key)}
+          <div className="address-copy-popover-scroll">
+            <span className="address-copy-menu-title">Copy</span>
+            {options.map((option) => (
+              <button
+                key={option.key}
+                type="button"
+                role="menuitem"
+                className={`address-copy-option${
+                  option.type === 'wallet' ? ' mono' : ''
+                }`}
+                disabled={linkBusy}
+                onClick={() => void onCopy(option.value, option.key)}
+              >
+                <span className="address-copy-option-icon">
+                  <ProviderLogo type={option.type} size={15} />
+                </span>
+                <span className="address-copy-option-copy">
+                  <small>{option.label}</small>
+                  <strong>{option.display}</strong>
+                </span>
+                <Icon name={copied === option.key ? 'check' : 'copy'} size={14} />
+              </button>
+            ))}
+            {unlinkedActions.length ? (
+              <>
+                <span className="address-copy-menu-title address-copy-menu-title-link">
+                  Link another account
+                </span>
+                {unlinkedActions.map((item) => (
+                  <button
+                    key={`link-${item.type}`}
+                    type="button"
+                    role="menuitem"
+                    className="address-copy-option address-copy-option-link"
+                    disabled={linkBusy}
+                    onClick={() => {
+                      if (linkBusy) return;
+                      openedByHover.current = false;
+                      item.onLink();
+                    }}
+                  >
+                    <span className="address-copy-option-icon">
+                      <ProviderLogo type={item.type} size={15} />
+                    </span>
+                    <span className="address-copy-option-copy">
+                      <strong>{item.label}</strong>
+                    </span>
+                    <span className="address-copy-link-action">
+                      <Icon name="link" size={12} />
+                      <span>Link</span>
+                    </span>
+                  </button>
+                ))}
+              </>
+            ) : null}
+          </div>
+          {linkBusy ? (
+            <div
+              className="account-link-busy"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
             >
-              <span className="address-copy-option-icon">
-                <ProviderLogo type={option.type} size={15} />
+              <span className="apple-spinner" aria-hidden="true">
+                {Array.from({ length: 8 }, (_, index) => (
+                  <span key={index} />
+                ))}
               </span>
-              <span className="address-copy-option-copy">
-                <small>{option.label}</small>
-                <strong>{option.display}</strong>
+              <span className="account-link-busy-label">
+                {busyLinkLabel
+                  ? `Opening ${busyLinkLabel}…`
+                  : 'Opening secure window…'}
               </span>
-              <Icon name={copied === option.key ? 'check' : 'copy'} size={14} />
-            </button>
-          ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -3749,17 +3881,30 @@ async function copyTextToClipboard(value: string) {
 function ReceiveQrPanel({
   address,
   identities,
+  accountLinks,
+  linkingType,
 }: {
   address: string | null;
   identities: LinkedIdentityView[];
+  accountLinks: AddressCopyLinkAction[];
+  linkingType: string | null;
 }) {
   const targets = receiveQrTargets(address, identities);
+  const targetIdentityTypes = new Set<string>(
+    targets.filter((target) => target.type !== 'wallet').map((target) => target.type),
+  );
+  const unlinkedActions = accountLinks.filter(
+    (item) => !item.linked && !targetIdentityTypes.has(item.type),
+  );
   const [selectedKey, setSelectedKey] = useState('');
   const [amount, setAmount] = useState('');
   const [asset, setAsset] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrError, setQrError] = useState('');
   const [actionMessage, setActionMessage] = useState('');
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [qrLinkingType, setQrLinkingType] = useState<string | null>(null);
+  const linkCopiedTimer = useRef<number | null>(null);
   const actionFlight = useSingleFlight();
 
   const activeTarget =
@@ -3785,6 +3930,26 @@ function ReceiveQrPanel({
       : asset
         ? `Pay me in ${qrAssetLabel(asset)} on Fliud`
         : 'Pay me on Fliud';
+
+  const qrLinkBusy = qrLinkingType !== null && linkingType === qrLinkingType;
+  const qrBusyLabel = unlinkedActions.find((item) => item.type === linkingType)?.label;
+
+  useEffect(() => {
+    if (linkingType === null) setQrLinkingType(null);
+  }, [linkingType]);
+
+  useEffect(
+    () => () => {
+      if (linkCopiedTimer.current !== null) {
+        window.clearTimeout(linkCopiedTimer.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setLinkCopied(false);
+  }, [link]);
 
   useEffect(() => {
     let active = true;
@@ -3859,80 +4024,157 @@ function ReceiveQrPanel({
 
   function copyPaymentLink() {
     if (!link) return;
+    setLinkCopied(false);
+    if (linkCopiedTimer.current !== null) {
+      window.clearTimeout(linkCopiedTimer.current);
+      linkCopiedTimer.current = null;
+    }
     void actionFlight.run('copy', async () => {
       try {
         await copyTextToClipboard(link);
         setActionMessage('Payment link copied.');
+        setLinkCopied(true);
+        linkCopiedTimer.current = window.setTimeout(() => {
+          linkCopiedTimer.current = null;
+          setLinkCopied(false);
+        }, 2000);
       } catch {
         setActionMessage('Could not copy the payment link.');
       }
     });
   }
 
+  function linkFromQr(item: AddressCopyLinkAction) {
+    if (linkingType) return;
+    setQrLinkingType(item.type);
+    item.onLink();
+  }
+
   return (
     <div className="receive-qr-grid">
-      <div className="qr-card">
-        <div className="qr-card-head">
-          <div>
-            <p className="overline">RECEIVING IDENTITY</p>
-            <h2>Choose where to get paid</h2>
+      <div className="qr-pick-col">
+        <div className="qr-card qr-pick-card">
+          <div className="qr-card-head">
+            <div>
+              <p className="overline">RECEIVING IDENTITY</p>
+              <h2>Choose where to get paid</h2>
+            </div>
+            <span className="qr-card-icon" aria-hidden="true">
+              <Icon name="link" size={20} />
+            </span>
           </div>
-          <span className="qr-card-icon" aria-hidden="true">
-            <Icon name="link" size={20} />
-          </span>
-        </div>
-        <p className="qr-card-lead">
-          Pick an identity to receive to, then add an optional amount or token.
-        </p>
+          <p className="qr-card-lead">
+            Pick an identity to receive to, then add an optional amount or token.
+          </p>
 
-        {targets.length ? (
-          <div
-            className="receive-target-grid"
-            role="radiogroup"
-            aria-label="Receiving identity"
-          >
-            {targets.map((target) => {
-              const selected = activeTarget?.key === target.key;
-              return (
-                <button
-                  key={target.key}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={`receive-target ${selected ? 'active' : ''}`}
-                  onClick={() => {
-                    setSelectedKey(target.key);
-                    setActionMessage('');
-                  }}
-                >
-                  <span className="qr-target-icon">
-                    {target.type === 'wallet' ? (
-                      <Icon name="wallet" size={18} />
-                    ) : (
-                      <ProviderLogo type={target.type} size={18} />
-                    )}
-                  </span>
-                  <span className="qr-target-copy">
-                    <strong>{target.label}</strong>
-                    <small>
-                      {target.type === 'wallet' ? shortAddress(target.value) : target.display}
-                    </small>
-                  </span>
-                  {selected ? (
-                    <span className="qr-target-check">
-                      <Icon name="check" size={14} />
+          {targets.length ? (
+            <div
+              className="receive-target-grid"
+              role="radiogroup"
+              aria-label="Receiving identity"
+            >
+              {targets.map((target) => {
+                const selected = activeTarget?.key === target.key;
+                return (
+                  <button
+                    key={target.key}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`receive-target ${selected ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedKey(target.key);
+                      setActionMessage('');
+                    }}
+                  >
+                    <span className="qr-target-icon">
+                      {target.type === 'wallet' ? (
+                        <Icon name="wallet" size={18} />
+                      ) : (
+                        <ProviderLogo type={target.type} size={18} />
+                      )}
                     </span>
-                  ) : null}
-                </button>
-              );
-            })}
+                    <span className="qr-target-copy">
+                      <strong>{target.label}</strong>
+                      <small>
+                        {target.type === 'wallet'
+                          ? shortAddress(target.value)
+                          : target.display}
+                      </small>
+                    </span>
+                    {selected ? (
+                      <span className="qr-target-check">
+                        <Icon name="check" size={14} />
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="empty-state compact">
+              <strong>No receiving identity yet</strong>
+              <p>Finish wallet setup or link an account below to create a QR code.</p>
+            </div>
+          )}
+        </div>
+
+        {unlinkedActions.length ? (
+          <div className={`qr-card qr-link-card${qrLinkBusy ? ' is-busy' : ''}`}>
+            <div className="qr-link-head">
+              <div>
+                <p className="overline">MORE WAYS TO GET PAID</p>
+                <h3>Link another account</h3>
+              </div>
+              <span className="qr-card-icon" aria-hidden="true">
+                <Icon name="link" size={18} />
+              </span>
+            </div>
+            <p className="qr-card-lead">
+              Link a social account to add it as a receiving identity.
+            </p>
+            <div className="receive-link-grid">
+              {unlinkedActions.map((item) => {
+                const busy = qrLinkBusy && linkingType === item.type;
+                return (
+                  <button
+                    key={item.type}
+                    type="button"
+                    className={`receive-link-button${busy ? ' is-busy' : ''}`}
+                    onClick={() => linkFromQr(item)}
+                    disabled={linkingType !== null}
+                    aria-busy={busy || undefined}
+                  >
+                    <span className="receive-link-icon">
+                      <ProviderLogo type={item.type} size={15} />
+                    </span>
+                    <span className="receive-link-label">{item.label}</span>
+                    <Icon name="link" size={12} />
+                  </button>
+                );
+              })}
+            </div>
+            {qrLinkBusy ? (
+              <div
+                className="account-link-busy"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                <span className="apple-spinner" aria-hidden="true">
+                  {Array.from({ length: 8 }, (_, index) => (
+                    <span key={index} />
+                  ))}
+                </span>
+                <span className="account-link-busy-label">
+                  {qrBusyLabel
+                    ? `Opening ${qrBusyLabel}…`
+                    : 'Opening secure window…'}
+                </span>
+              </div>
+            ) : null}
           </div>
-        ) : (
-          <div className="empty-state compact">
-            <strong>No receiving identity yet</strong>
-            <p>Link an account in Profile or finish wallet setup to create a QR code.</p>
-          </div>
-        )}
+        ) : null}
 
         {activeTarget ? (
           <details className="qr-advanced">
@@ -3997,7 +4239,11 @@ function ReceiveQrPanel({
           </span>
         </div>
         <p className="qr-card-lead">
-          Scan the code or share the link to get paid to your selected identity.
+          {activeTarget
+            ? activeTarget.type === 'wallet'
+              ? 'Scan or share to get paid to your wallet.'
+              : `Scan or share to get paid to ${activeTarget.label} ${activeTarget.display}.`
+            : 'Scan the code or share the link to get paid to your selected identity.'}
         </p>
 
         <div className="qr-stage">
@@ -4032,12 +4278,43 @@ function ReceiveQrPanel({
           <>
             <div className="qr-summary">
               <span>Payment link</span>
-              <code>{link || 'Complete the fields above to generate a link.'}</code>
+              <div className="qr-link-field">
+                <code>{link || 'Complete the fields above to generate a link.'}</code>
+                <button
+                  type="button"
+                  className={`qr-link-copy${linkCopied ? ' is-copied' : ''}`}
+                  onClick={copyPaymentLink}
+                  disabled={
+                    !link || Boolean(amountError) || actionFlight.activeKey !== null
+                  }
+                  aria-label={
+                    actionFlight.activeKey === 'copy'
+                      ? 'Copying payment link'
+                      : linkCopied
+                        ? 'Payment link copied'
+                        : 'Copy payment link'
+                  }
+                  title={linkCopied ? 'Copied' : 'Copy payment link'}
+                  aria-busy={actionFlight.activeKey === 'copy'}
+                >
+                  {actionFlight.activeKey === 'copy' ? (
+                    <span className="qr-action-spinner" aria-hidden="true" />
+                  ) : (
+                    <Icon name={linkCopied ? 'check' : 'copy'} size={15} />
+                  )}
+                </button>
+              </div>
             </div>
 
-            <div className="receive-qr-actions">
+            <div
+              className="receive-qr-actions"
+              role="group"
+              aria-label="Share payment link and QR code"
+            >
               <SocialShareButton
-                className="btn btn-primary btn-sm"
+                iconOnly
+                className="qr-action-button qr-action-button-primary"
+                label="Share payment link"
                 title="Pay me on Fliud"
                 text={receiveShareText}
                 url={link}
@@ -4049,39 +4326,45 @@ function ReceiveQrPanel({
               />
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="qr-action-button"
                 onClick={shareQrImage}
                 disabled={
                   !qrDataUrl || Boolean(amountError) || actionFlight.activeKey !== null
                 }
+                aria-label={
+                  actionFlight.activeKey === 'share'
+                    ? 'Sharing QR image'
+                    : 'Share QR image'
+                }
+                title="Share QR image"
                 aria-busy={actionFlight.activeKey === 'share'}
               >
-                <Icon name="share" size={14} />
-                {actionFlight.activeKey === 'share' ? 'Sharing…' : 'Share QR image'}
+                {actionFlight.activeKey === 'share' ? (
+                  <span className="qr-action-spinner" aria-hidden="true" />
+                ) : (
+                  <Icon name="qr" size={17} />
+                )}
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="qr-action-button"
                 onClick={downloadQrImage}
                 disabled={
                   !qrDataUrl || Boolean(amountError) || actionFlight.activeKey !== null
                 }
+                aria-label={
+                  actionFlight.activeKey === 'download'
+                    ? 'Downloading QR image'
+                    : 'Download PNG'
+                }
+                title="Download PNG"
                 aria-busy={actionFlight.activeKey === 'download'}
               >
-                <Icon name="download" size={14} />
-                {actionFlight.activeKey === 'download' ? 'Saving…' : 'Download PNG'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={copyPaymentLink}
-                disabled={
-                  !link || Boolean(amountError) || actionFlight.activeKey !== null
-                }
-                aria-busy={actionFlight.activeKey === 'copy'}
-              >
-                <Icon name="copy" size={14} />
-                {actionFlight.activeKey === 'copy' ? 'Copying…' : 'Copy link'}
+                {actionFlight.activeKey === 'download' ? (
+                  <span className="qr-action-spinner" aria-hidden="true" />
+                ) : (
+                  <Icon name="download" size={17} />
+                )}
               </button>
             </div>
             {actionMessage ? (
@@ -8556,7 +8839,7 @@ export function WalletApp({
       }
     })();
   }
-  const linkActions: Array<{
+  const allLinkActions: Array<{
     type: string;
     action: () => void | Promise<unknown>;
     label: string;
@@ -8573,7 +8856,22 @@ export function WalletApp({
     { type: 'tiktok_oauth', action: linkTiktok, label: 'TikTok' },
     { type: 'instagram_oauth', action: linkInstagram, label: 'Instagram' },
     { type: 'farcaster', action: linkFarcaster, label: 'Farcaster' },
-  ].filter(({ type }) => !currentAccountTypes.has(type));
+  ];
+  const linkActions = allLinkActions.filter(
+    ({ type }) => !currentAccountTypes.has(type),
+  );
+  const accountLinks: AddressCopyLinkAction[] = allLinkActions.map(
+    ({ type, label, action }) => ({
+      type,
+      label,
+      linked: currentAccountTypes.has(type),
+      onLink: () => runLinkAction(type, label, action),
+    }),
+  );
+  const linkedIdentityTypes = new Set(linkedIdentities.map((identity) => identity.type));
+  const receiveLinkActions = accountLinks.filter(
+    (item) => !item.linked && !linkedIdentityTypes.has(item.type),
+  );
   const actionIsRefund = actionSuccess?.mode === 'refund';
 
   return (
@@ -8708,6 +9006,8 @@ export function WalletApp({
                     copied={copied}
                     onCopy={copyText}
                     variant="balance"
+                    accountLinks={accountLinks}
+                    linkingType={linkingType}
                   />
                 </div>
               </div>
@@ -10683,54 +10983,103 @@ export function WalletApp({
                   Manage links
                 </button>
               </div>
-              <div className="list-card">
-                {linkedIdentities.length ? (
-                  linkedIdentities.map((identity) => {
-                    const copyKey = `identity-${identity.type}-${identity.value}`;
-                    const displayValue = displayIdentityValue(
-                      identity.type,
-                      identity.value,
-                    );
-                    const copiedNow = copied === copyKey;
-                    return (
-                      <div
-                        className="identity-row"
-                        key={`${identity.type}:${identity.value}`}
-                      >
-                        <span className="asset-avatar provider-logo">
-                          <ProviderLogo type={identity.type} />
-                        </span>
-                        <div className="identity-info">
-                          <strong>{displayIdentity(identity.type)}</strong>
-                          <small>{displayValue}</small>
-                        </div>
-                        <button
-                          type="button"
-                          className={`btn btn-secondary btn-sm identity-copy-button${
-                            copiedNow ? ' is-copied' : ''
-                          }`}
-                          onClick={() => void copyText(displayValue, copyKey)}
-                          aria-label={`Copy ${displayIdentity(identity.type)} ${displayValue}`}
-                        >
-                          <Icon name={copiedNow ? 'check' : 'copy'} size={14} />
-                          <span>{copiedNow ? 'Copied' : 'Copy'}</span>
-                        </button>
+              <div className="list-card receive-identity-list">
+                {linkedIdentities.map((identity) => {
+                  const copyKey = `identity-${identity.type}-${identity.value}`;
+                  const displayValue = displayIdentityValue(
+                    identity.type,
+                    identity.value,
+                  );
+                  const copiedNow = copied === copyKey;
+                  return (
+                    <div
+                      className="identity-row"
+                      key={`${identity.type}:${identity.value}`}
+                    >
+                      <span className="asset-avatar provider-logo">
+                        <ProviderLogo type={identity.type} />
+                      </span>
+                      <div className="identity-info">
+                        <strong>{displayIdentity(identity.type)}</strong>
+                        <small>{displayValue}</small>
                       </div>
-                    );
-                  })
-                ) : (
-                  <div className="empty-state compact">
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-sm identity-copy-button${
+                          copiedNow ? ' is-copied' : ''
+                        }`}
+                        onClick={() => void copyText(displayValue, copyKey)}
+                        aria-label={`Copy ${displayIdentity(identity.type)} ${displayValue}`}
+                      >
+                        <Icon name={copiedNow ? 'check' : 'copy'} size={14} />
+                        <span>{copiedNow ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+                {!linkedIdentities.length ? (
+                  <div className="identity-empty-note">
                     <strong>No linked identities yet</strong>
-                    <p>Link an account in Profile so people can pay you by that identity.</p>
+                    <span>Link a social below to receive by that identity.</span>
+                  </div>
+                ) : null}
+                {receiveLinkActions.length ? (
+                  <div className="identity-link-panel">
+                    <span className="identity-link-title">Link another account</span>
+                    <div className="identity-link-grid">
+                      {receiveLinkActions.map((item) => {
+                        const busy = linkingType === item.type;
+                        return (
+                          <button
+                            key={item.type}
+                            type="button"
+                            className={`identity-link-button${busy ? ' is-busy' : ''}`}
+                            onClick={() => {
+                              if (!linkingType) item.onLink();
+                            }}
+                            disabled={linkingType !== null}
+                            aria-busy={busy || undefined}
+                          >
+                            <span className="identity-link-icon">
+                              <ProviderLogo type={item.type} size={14} />
+                            </span>
+                            <span className="identity-link-label">{item.label}</span>
+                            {busy ? (
+                              <span className="link-spinner" aria-hidden="true" />
+                            ) : (
+                              <Icon name="link" size={12} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                {address ? (
+                  <div className="identity-row identity-wallet-row">
+                    <span className="asset-avatar provider-logo identity-wallet-icon">
+                      <Icon name="wallet" size={17} />
+                    </span>
+                    <div className="identity-info">
+                      <strong>Wallet address</strong>
+                      <small>{shortAddress(address)}</small>
+                    </div>
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => setSection('profile')}
+                      className={`btn btn-secondary btn-sm identity-copy-button${
+                        copied === 'receive-wallet' ? ' is-copied' : ''
+                      }`}
+                      onClick={() => void copyText(address, 'receive-wallet')}
+                      aria-label="Copy wallet address"
                     >
-                      Link an account
+                      <Icon
+                        name={copied === 'receive-wallet' ? 'check' : 'copy'}
+                        size={14}
+                      />
+                      <span>{copied === 'receive-wallet' ? 'Copied' : 'Copy'}</span>
                     </button>
                   </div>
-                )}
+                ) : null}
               </div>
               <p className="page-note">
                 Payments sent to an identity wait in your Inbox until you claim them to this
@@ -10751,21 +11100,20 @@ export function WalletApp({
                   copied={copied}
                   onCopy={copyText}
                   variant="address-box"
+                  accountLinks={accountLinks}
+                  linkingType={linkingType}
                 />
-                <div className="receive-actions">
-                  <button
-                    className="btn btn-primary"
-                    onClick={() => void copyText(address, 'receive-copy')}
-                  >
-                    {copied === 'receive-copy' ? 'Copied' : 'Copy address'}
-                  </button>
-                </div>
                 <p className="card-note">
                   Send XLM or any supported asset to this address.
                 </p>
               </div>
 
-              <ReceiveQrPanel address={address} identities={linkedIdentities} />
+              <ReceiveQrPanel
+                address={address}
+                identities={linkedIdentities}
+                accountLinks={accountLinks}
+                linkingType={linkingType}
+              />
             </section>
           ) : null}
 
@@ -10811,6 +11159,8 @@ export function WalletApp({
                     copied={copied}
                     onCopy={copyText}
                     variant="profile-address"
+                    accountLinks={accountLinks}
+                    linkingType={linkingType}
                   />
                 </div>
               </div>
