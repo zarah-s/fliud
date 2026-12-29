@@ -131,9 +131,11 @@ Privy session.
   Senders use their own wallet authorization. Never collect sender seed phrases or secret keys.
 - Direct wallet-address sends bypass the vault and policy, settle immediately, and show no protocol
   fee; network base fees still apply.
-- Saved beneficiaries and recent recipients are stored locally per wallet/network and prefill the
-  recipient field. GitHub recipients show a public profile preview; Discord usernames resolve
-  against the linked-handle directory, blocking ambiguous discriminators.
+- Saved beneficiaries and recent recipients are kept in an encrypted browser vault per wallet and
+  network and prefill the recipient field. The vault survives idle auto-lock and sign-out at rest;
+  decrypting it requires a fresh deterministic signature from the user's Privy embedded wallet. See
+  **Encrypted Browser Vault** below. GitHub recipients show a public profile preview; Discord
+  usernames resolve against the linked-handle directory, blocking ambiguous discriminators.
 
 ### Receive
 
@@ -141,7 +143,12 @@ Privy session.
   the target identity (or wallet) and holds a collapsed **Advanced** amount/token request; the second
   card shows the QR preview, payment link, and share/download/copy actions.
 - Show linked Privy identities that can receive an identity-addressed payment, with a share/copy
-  action for each.
+  action for each. Linked identities are listed before the wallet address, and the wallet address is
+  last.
+- The QR selector defaults to the first linked social identity rather than the wallet address, then
+  remembers the last chosen identity type. The stored preference is only the provider type name
+  (for example `twitter_oauth`), never the handle or address. The wallet is used only when it is the
+  sole available target or the stored type is no longer linked.
 - Explain simply that identity-addressed payments are held for the recipient to claim; do not imply
   that this is a direct payment to an email/social provider.
 - QR codes use the versioned launch link schema so a phone camera opens the link and prefills Send.
@@ -406,6 +413,53 @@ Fliud Web/PWA (React)
   after the configured window, and clears cached wallet data; no custom biometric secret or
   credential is stored locally.
 
+### Encrypted Browser Vault
+
+Saved beneficiaries and recent recipients are the only recipient data Fliud intentionally keeps
+across browser sessions. They are encrypted in `localStorage` and can be decrypted only by the bound
+wallet.
+
+- **Location and slot:** one envelope per wallet and network at
+  `fliud-beneficiary-vault-v1:<slot>`, where `slot` is
+  `SHA-256("fliud:beneficiary-vault-slot:v1|<network>|<wallet address>")`. The raw address is not
+  part of the storage key.
+- **Envelope:** `{ version: 1, salt, iv, ciphertext }`, with a random 32-byte salt, a fresh random
+  12-byte IV per write, and base64-encoded AES-GCM ciphertext. The plaintext is a versioned JSON
+  payload containing sanitized beneficiaries and recent recipients.
+- **Key derivation:** the browser asks Privy to sign the raw SHA-256 hash of
+  `fliud:beneficiary-vault-key:v1|<network>|<wallet address>`, verifies the 64-byte signature against
+  the wallet public key, and on first creation signs twice to confirm determinism. The signature is
+  used as HKDF input key material with SHA-256, the envelope salt, and info
+  `fliud-beneficiary-vault-v1` to derive a non-extractable AES-256-GCM key. The private key never
+  leaves Privy.
+- **Authenticated binding:** AES-GCM additional authenticated data is
+  `fliud:beneficiary-vault-aad:v1|1|<network>|<wallet address>`, so an envelope cannot be replayed
+  across wallets, networks, or versions. Tampered or undecryptable envelopes are discarded.
+- **Session behavior:** the derived key and salt live in memory only and are never written to
+  storage. Writes are serialized so stale async writes cannot overwrite newer data. On reload,
+  unlock, or returning after idle auto-lock, the vault is decrypted in the background using a fresh
+  Privy signature and restores beneficiaries and recent recipients. If the account has no vault yet,
+  it is created on first save. An empty vault removes its envelope. Explicit sign-out and idle lock
+  clear the in-memory key, the session cache, and wallet UI state; the encrypted envelope remains on
+  disk and is unreadable without the wallet signature.
+- **What is not in the vault:** no Privy identity token, no private key, no balances, and no proof
+  payload. The session-scoped UI cache below is separate and cleared on lock or sign-out.
+
+### Browser Storage Summary
+
+- **`sessionStorage` (`fliud-wallet-cache-v2`):** short-lived UI cache for balances, Inbox,
+  activity, last send identity type, sent credential labels, beneficiaries, and confirmed
+  recipients. It has a 24-hour TTL, is scoped to the active wallet and network, and is cleared on
+  sign-out, idle auto-lock, or unauthenticated state. It never stores Privy tokens.
+- **`localStorage`:** encrypted beneficiary/recent-recipient vault, theme choice, idle-lock interval,
+  last activity timestamp, hide-balances flag, one-time social-link prompt flag, and the Receive
+  last-used identity type (`fliud-receive-identity-type-v1`, provider type only).
+- **Legacy keys:** startup removes older plaintext storage keys left by earlier builds
+  (`fliud-wallet-cache-v1`, `fliud-confirmed-recipients-v1`, `fliud-biometric-unlock-v1`,
+  `fliud-active-section-v1`, `fliud-theme`).
+- **Service worker:** caches the static app shell only. Authenticated API responses and tokens are
+  never cached.
+
 ## Platforms
 
 - **Web:** Primary platform. Responsive React app with desktop side navigation and mobile bottom
@@ -459,7 +513,8 @@ Implemented:
   dialog, automatic USDC/USDT trustlines, idle auto-lock, Home balances with USD pricing and token
   rows, Transactions with CSV/PDF statements, Send with QR upload and payment-link prefill, Inbox with
   Claim/Claim all, refund flows, Receive QR/share flows, Profile, light/dark, and a static app-shell
-  PWA.
+  PWA. Beneficiaries and recent recipients persist in an encrypted browser vault keyed from a
+  deterministic Privy wallet signature and HKDF; session UI cache is cleared on lock or sign-out.
 - Wallet backend authenticates Privy identity tokens, keeps the prover bearer secret server-side,
   caches proofs keyed by user/identity/wallet/circuit/VK, lazily warms claimable identity proofs,
   rate-limits and invalidates caches on identity/wallet changes or signer revocation, normalizes

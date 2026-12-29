@@ -57,6 +57,9 @@ Production-standard Fliud wallet with zero-knowledge identity claims on Stellar/
 - [x] Add GitHub and Discord recipient previews, local recipient confirmation for unsupported or warning recipients, saved beneficiaries, and self-recipient handling
 - [x] Auto-detect wallet, phone, and email recipients, and add subtle start/completion haptics on hold-to-send
 - [x] Rename Portfolio to Transactions, add server-paginated Inbox and paginated activity, and add receipt sharing plus CSV/PDF statements
+- [x] Add AES-256-GCM browser vault for beneficiaries and recent recipients keyed from a deterministic Privy wallet signature and HKDF, with session-scoped UI cache cleared on lock/sign-out
+- [x] Make Receive list linked identities before the wallet address, default the QR selector to the first linked identity, and remember only the last chosen identity type
+- [x] Add `DESIGN.md` with visual language and `images/` with simulated desktop, tablet, and mobile product screenshots
 
 ## Phase 6 - Testnet Deploy & Production Readiness
 - [x] Add `docs/DEPLOY.md` and update `stellar/README.md` / `zk-prover/README.md` version docs

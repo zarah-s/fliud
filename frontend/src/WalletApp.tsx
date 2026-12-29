@@ -143,6 +143,7 @@ const IDLE_LOCK_MINUTES_STORAGE_KEY = 'fliud-idle-lock-minutes';
 const LAST_ACTIVITY_STORAGE_KEY = 'fliud-last-activity-at-v1';
 const SECTION_STORAGE_KEY = 'fliud-active-section-v1';
 const SOCIAL_LINK_PROMPT_STORAGE_KEY = 'fliud-social-link-prompt-v1';
+const RECEIVE_IDENTITY_STORAGE_KEY = 'fliud-receive-identity-type-v1';
 const SOCIAL_LINK_PROMPT_DELAY_MS = 3200;
 const IDLE_LOCK_OPTIONS = [1, 5, 10, 15, 30, 60] as const;
 const PORTFOLIO_PAGE_SIZE = 8;
@@ -239,6 +240,26 @@ function writeSocialLinkPromptSeen() {
     localStorage.setItem(SOCIAL_LINK_PROMPT_STORAGE_KEY, '1');
   } catch {
     // The in-memory guard still prevents repeats for this session.
+  }
+}
+
+function readStoredReceiveIdentityType(): IdentityTypeName | '' {
+  try {
+    const stored = localStorage.getItem(RECEIVE_IDENTITY_STORAGE_KEY);
+    if (stored && IDENTITY_TYPES.some((item) => item.name === stored)) {
+      return stored as IdentityTypeName;
+    }
+  } catch {
+    // Fall back to the first linked identity when storage is unavailable.
+  }
+  return '';
+}
+
+function writeStoredReceiveIdentityType(type: IdentityTypeName) {
+  try {
+    localStorage.setItem(RECEIVE_IDENTITY_STORAGE_KEY, type);
+  } catch {
+    // The current selection still works when storage is unavailable.
   }
 }
 
@@ -1290,7 +1311,9 @@ function AddressCopyMenu({
   linkingType?: string | null;
 }) {
   const [open, setOpen] = useState(false);
+  const [scrollHints, setScrollHints] = useState({ up: false, down: false });
   const rootRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<number | null>(null);
   const openedByHover = useRef(false);
 
@@ -1301,15 +1324,6 @@ function AddressCopyMenu({
     display: string;
     type: string;
   }> = [];
-  if (address) {
-    options.push({
-      key: `${variant}-wallet`,
-      label: 'Wallet address',
-      value: address,
-      display: shortAddress(address),
-      type: 'wallet',
-    });
-  }
   for (const identity of identities) {
     if (identity.type === 'wallet') continue;
     const display = displayIdentityValue(identity.type, identity.value);
@@ -1320,6 +1334,15 @@ function AddressCopyMenu({
       value: display,
       display,
       type: identity.type,
+    });
+  }
+  if (address) {
+    options.push({
+      key: `${variant}-wallet`,
+      label: 'Wallet address',
+      value: address,
+      display: shortAddress(address),
+      type: 'wallet',
     });
   }
 
@@ -1390,12 +1413,44 @@ function AddressCopyMenu({
     : [];
   const busyLinkLabel = accountLinks?.find((item) => item.type === linkingType)?.label;
 
+  function updateScrollHints() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const down = el.scrollHeight - el.scrollTop - el.clientHeight > 2;
+    const up = el.scrollTop > 2;
+    setScrollHints((current) =>
+      current.up === up && current.down === down ? current : { up, down },
+    );
+  }
+
+  function scrollMenu(direction: 'up' | 'down') {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = Math.max(140, Math.round(el.clientHeight * 0.7));
+    el.scrollBy({ top: direction === 'down' ? distance : -distance, behavior: 'smooth' });
+  }
+
   useEffect(
     () => () => {
       clearCloseTimer();
     },
     [],
   );
+
+  useEffect(() => {
+    if (!open) {
+      setScrollHints({ up: false, down: false });
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    updateScrollHints();
+    window.addEventListener('resize', updateScrollHints);
+    return () => {
+      window.removeEventListener('resize', updateScrollHints);
+    };
+  }, [open, options.length, unlinkedActions.length]);
 
   useEffect(() => {
     if (!linkBusy) return;
@@ -1531,7 +1586,13 @@ function AddressCopyMenu({
           }
           aria-busy={linkBusy || undefined}
         >
-          <div className="address-copy-popover-scroll">
+          <div
+            className={`address-copy-popover-scroll${
+              scrollHints.up || scrollHints.down ? ' is-scrollable' : ''
+            }`}
+            ref={scrollRef}
+            onScroll={updateScrollHints}
+          >
             <span className="address-copy-menu-title">Copy</span>
             {options.map((option) => (
               <button
@@ -1587,6 +1648,27 @@ function AddressCopyMenu({
               </>
             ) : null}
           </div>
+          {!linkBusy && (scrollHints.up || scrollHints.down) ? (
+            <>
+              <div className="address-copy-scroll-fade" aria-hidden="true" />
+              <button
+                type="button"
+                role="menuitem"
+                className={`address-copy-scroll-hint${
+                  scrollHints.down ? ' is-down' : ' is-up'
+                }`}
+                onClick={() => scrollMenu(scrollHints.down ? 'down' : 'up')}
+                aria-label={
+                  scrollHints.down
+                    ? 'Scroll down for more accounts'
+                    : 'Scroll up for more accounts'
+                }
+                title={scrollHints.down ? 'More accounts below' : 'Scroll up'}
+              >
+                <Icon name="chevron" size={13} />
+              </button>
+            </>
+          ) : null}
           {linkBusy ? (
             <div
               className="account-link-busy"
@@ -3794,15 +3876,6 @@ function receiveQrTargets(address: string | null, identities: LinkedIdentityView
     label: string;
     display: string;
   }[] = [];
-  if (address && isValidStellarPublicKey(address)) {
-    targets.push({
-      key: `wallet:${address}`,
-      type: 'wallet',
-      value: address,
-      label: 'Wallet address',
-      display: address,
-    });
-  }
   const seen = new Set<string>();
   for (const identity of identities) {
     if (identity.type === 'wallet') continue;
@@ -3821,6 +3894,15 @@ function receiveQrTargets(address: string | null, identities: LinkedIdentityView
       value,
       label: spec.label,
       display: displayIdentityValue(type, value),
+    });
+  }
+  if (address && isValidStellarPublicKey(address)) {
+    targets.push({
+      key: `wallet:${address}`,
+      type: 'wallet',
+      value: address,
+      label: 'Wallet address',
+      display: address,
     });
   }
   return targets;
@@ -3897,6 +3979,7 @@ function ReceiveQrPanel({
     (item) => !item.linked && !targetIdentityTypes.has(item.type),
   );
   const [selectedKey, setSelectedKey] = useState('');
+  const [lastIdentityType] = useState(readStoredReceiveIdentityType);
   const [amount, setAmount] = useState('');
   const [asset, setAsset] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -3908,7 +3991,10 @@ function ReceiveQrPanel({
   const actionFlight = useSingleFlight();
 
   const activeTarget =
-    targets.find((target) => target.key === selectedKey) ?? targets[0] ?? null;
+    targets.find((target) => target.key === selectedKey) ??
+    targets.find((target) => target.type === lastIdentityType) ??
+    targets[0] ??
+    null;
   const assetOptions = receiveAssetOptions();
   const amountError = validateQrAmount(amount);
   const link =
@@ -4084,6 +4170,7 @@ function ReceiveQrPanel({
                     className={`receive-target ${selected ? 'active' : ''}`}
                     onClick={() => {
                       setSelectedKey(target.key);
+                      writeStoredReceiveIdentityType(target.type);
                       setActionMessage('');
                     }}
                   >
@@ -11023,6 +11110,31 @@ export function WalletApp({
                     <span>Link a social below to receive by that identity.</span>
                   </div>
                 ) : null}
+                {address ? (
+                  <div className="identity-row identity-wallet-row">
+                    <span className="asset-avatar provider-logo identity-wallet-icon">
+                      <Icon name="wallet" size={17} />
+                    </span>
+                    <div className="identity-info">
+                      <strong>Wallet address</strong>
+                      <small>{shortAddress(address)}</small>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn btn-secondary btn-sm identity-copy-button${
+                        copied === 'receive-wallet' ? ' is-copied' : ''
+                      }`}
+                      onClick={() => void copyText(address, 'receive-wallet')}
+                      aria-label="Copy wallet address"
+                    >
+                      <Icon
+                        name={copied === 'receive-wallet' ? 'check' : 'copy'}
+                        size={14}
+                      />
+                      <span>{copied === 'receive-wallet' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                ) : null}
                 {receiveLinkActions.length ? (
                   <div className="identity-link-panel">
                     <span className="identity-link-title">Link another account</span>
@@ -11055,31 +11167,6 @@ export function WalletApp({
                     </div>
                   </div>
                 ) : null}
-                {address ? (
-                  <div className="identity-row identity-wallet-row">
-                    <span className="asset-avatar provider-logo identity-wallet-icon">
-                      <Icon name="wallet" size={17} />
-                    </span>
-                    <div className="identity-info">
-                      <strong>Wallet address</strong>
-                      <small>{shortAddress(address)}</small>
-                    </div>
-                    <button
-                      type="button"
-                      className={`btn btn-secondary btn-sm identity-copy-button${
-                        copied === 'receive-wallet' ? ' is-copied' : ''
-                      }`}
-                      onClick={() => void copyText(address, 'receive-wallet')}
-                      aria-label="Copy wallet address"
-                    >
-                      <Icon
-                        name={copied === 'receive-wallet' ? 'check' : 'copy'}
-                        size={14}
-                      />
-                      <span>{copied === 'receive-wallet' ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  </div>
-                ) : null}
               </div>
               <p className="page-note">
                 Payments sent to an identity wait in your Inbox until you claim them to this
@@ -11088,7 +11175,9 @@ export function WalletApp({
 
               <div className="receive-card">
                 <div className="receive-card-head">
-                  <span className="asset-avatar native">H</span>
+                  <span className="asset-avatar native" aria-hidden="true">
+                    <Icon name="wallet" size={18} />
+                  </span>
                   <div>
                     <small>WALLET</small>
                     <strong>Your receiving address</strong>
