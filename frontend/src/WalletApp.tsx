@@ -2339,12 +2339,6 @@ function buildActionReceipt(data: ActionSuccess, walletAddress: string | null): 
         value: group ? `${group.amount} ${group.symbol}` : 'N/A',
       },
     ];
-    if (group?.fee) {
-      lines.push({
-        label: `Protocol fee retained (${group.symbol})`,
-        value: `${group.fee} ${group.symbol}`,
-      });
-    }
     if (walletAddress) {
       lines.push({ label: 'Wallet', value: walletAddress, mono: true });
     }
@@ -2461,9 +2455,6 @@ function buildActivityReceipt(
   const lines: ReceiptLine[] = [];
   if (isRefund) {
     lines.push({ label: 'Refunded', value: `${displayAmount} ${symbol}` });
-    if (fee) {
-      lines.push({ label: 'Protocol fee retained', value: `${fee} ${symbol}` });
-    }
   } else {
     if (isSent && fee) {
       lines.push({ label: 'Protocol fee', value: `${fee} ${symbol}` });
@@ -3675,18 +3666,16 @@ function ActivityDetail({
             {hideAmounts ? HIDDEN_AMOUNT : amount} {symbol}
           </strong>
         </div>
-        {fee && isSent ? (
+        {fee && isSent && item.status !== 'refunded' ? (
           <div className="activity-detail-item">
-            <span>
-              {item.status === 'refunded' ? 'Protocol fee retained' : 'Protocol fee'}
-            </span>
+            <span>Protocol fee</span>
             <strong>
               <TokenLogo symbol={symbol} size={14} />
               {hideAmounts ? HIDDEN_AMOUNT : fee} {symbol}
             </strong>
           </div>
         ) : null}
-        {total ? (
+        {total && item.status !== 'refunded' ? (
           <div className="activity-detail-item">
             <span>Total paid</span>
             <strong>
@@ -3728,9 +3717,6 @@ function ActivityDetail({
             <strong>Refund available</strong>
             <small>
               Return {hideAmounts ? HIDDEN_AMOUNT : amount} {symbol} to your wallet.
-              {fee
-                ? ` The protocol fee of ${hideAmounts ? HIDDEN_AMOUNT : fee} ${symbol} is retained.`
-                : ' No protocol fee applies.'}
             </small>
           </div>
           <button
@@ -3755,8 +3741,8 @@ function ActivityDetail({
       {deadline && !item.consumed ? (
         <p className="activity-detail-explainer">
           {refundable
-            ? 'The refund window has ended. You can refund this unclaimed payment now; the recipient can still claim unless you refund it. Refunds return the net amount after the protocol fee.'
-            : 'Not automatic: after this time the sender can refund unclaimed funds. The recipient can still claim unless it is refunded. A refund returns the payment minus the protocol fee.'}
+            ? 'The refund window has ended. You can refund this unclaimed payment now; the recipient can still claim unless you refund it.'
+            : 'Not automatic: after this time the sender can refund unclaimed funds. The recipient can still claim unless it is refunded.'}
         </p>
       ) : null}
       <div className="activity-detail-actions">
@@ -4645,6 +4631,7 @@ export function WalletApp({
   const [walletAddressOverride, setWalletAddressOverride] = useState<string | null>(null);
   const [unlinkingKey, setUnlinkingKey] = useState<string | null>(null);
   const [pendingUnlink, setPendingUnlink] = useState<PrivyIdentityEntry | null>(null);
+  const [pendingRefund, setPendingRefund] = useState<WalletActivity | null>(null);
   const [fallbackIdentityToken, setFallbackIdentityToken] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState('');
@@ -5621,6 +5608,7 @@ export function WalletApp({
         actionSuccess ||
         errorDialog ||
         pendingUnlink ||
+        pendingRefund ||
         fundingNoticeAddress ||
         claimAllOpen ||
         claimAllPreparing ||
@@ -6068,6 +6056,15 @@ export function WalletApp({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [claimAllOpen, claimingId]);
+
+  useEffect(() => {
+    if (!pendingRefund) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPendingRefund(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingRefund]);
 
   useEffect(() => {
     if (!ready || !authenticated || hookIdentityToken) return;
@@ -7295,6 +7292,18 @@ export function WalletApp({
     }
   }
 
+  function requestRefund(item: WalletActivity) {
+    if (refundingIdRef.current || refundingId !== null) return;
+    setPendingRefund(item);
+  }
+
+  function confirmRefund() {
+    const item = pendingRefund;
+    if (!item) return;
+    setPendingRefund(null);
+    void refundDeposit(item);
+  }
+
   async function refundDeposit(item: WalletActivity) {
     if (!identityToken || !address) {
       showError('Sign in required', 'Sign in and finish wallet setup first.');
@@ -7359,16 +7368,12 @@ export function WalletApp({
         token_address: prepared.deposit.token_address || item.token_address,
       });
       const refunded = formatUnits(prepared.deposit.net_amount, decimals);
-      const fee =
-        prepared.deposit.fee_amount && prepared.deposit.fee_amount !== '0'
-          ? formatUnits(prepared.deposit.fee_amount, decimals)
-          : null;
       applyOptimisticRefund(item.deposit_id, result.txHash);
       setActionSuccess({
         mode: 'refund',
         count: 1,
         txHash: result.txHash,
-        groups: [{ symbol, amount: refunded, fee }],
+        groups: [{ symbol, amount: refunded, fee: null }],
       });
       setRefundingId(null);
       try {
@@ -8960,6 +8965,27 @@ export function WalletApp({
     (item) => !item.linked && !linkedIdentityTypes.has(item.type),
   );
   const actionIsRefund = actionSuccess?.mode === 'refund';
+  const pendingRefundCredential = pendingRefund
+    ? resolveActivityCredential(pendingRefund, sentCredentials, linkedIdentityHashes)
+    : null;
+  const pendingRefundType =
+    pendingRefundCredential?.type ??
+    (pendingRefund ? activityIdentityType(pendingRefund) : null) ??
+    'wallet';
+  const pendingRefundIdentityValue =
+    pendingRefundCredential && pendingRefundType !== 'wallet'
+      ? shortCredentialValue(
+          pendingRefundCredential.type,
+          pendingRefundCredential.value,
+        )
+      : '';
+  const pendingRefundSymbol = pendingRefund ? assetSymbol(pendingRefund) : '';
+  const pendingRefundAmount = pendingRefund
+    ? formatUnits(
+        activityDisplayAmount(pendingRefund),
+        pendingRefund.token_decimals ?? 7,
+      )
+    : '';
 
   return (
     <div className="app-shell">
@@ -9166,7 +9192,7 @@ export function WalletApp({
                         </strong>
                         <small>
                           Unclaimed payments past their refund window can be returned to
-                          your wallet, minus the protocol fee.
+                          your wallet.
                         </small>
                       </div>
                       <button
@@ -9357,7 +9383,7 @@ export function WalletApp({
                             walletAddress={address}
                             refundingId={refundingId}
                             activationRequired={activationBlocksActions}
-                            onRefund={refundDeposit}
+                            onRefund={requestRefund}
                           />
                         ) : null}
                       </div>
@@ -9641,7 +9667,7 @@ export function WalletApp({
                                   walletAddress={address}
                                   refundingId={refundingId}
                                   activationRequired={activationBlocksActions}
-                                  onRefund={refundDeposit}
+                                  onRefund={requestRefund}
                                 />
                               ) : null}
                             </div>
@@ -10960,7 +10986,7 @@ export function WalletApp({
                         ) : null}
                         <p className="form-note">
                           {sendRefundExpiryDate
-                            ? `Recipient can claim anytime. After ${formatExpiryDate(sendRefundExpiryDate)}, unclaimed funds can be refunded to you, minus the protocol fee.`
+                            ? `Recipient can claim anytime. After ${formatExpiryDate(sendRefundExpiryDate)}, unclaimed funds can be refunded to you.`
                             : 'Enter a custom claim window between 1 day and 30 days.'}
                         </p>
                       </div>
@@ -11441,6 +11467,83 @@ export function WalletApp({
         </div>
       ) : null}
 
+      {pendingRefund ? (
+        <div
+          className="success-overlay"
+          role="presentation"
+          onClick={() => setPendingRefund(null)}
+        >
+          <div
+            className="success-dialog claim-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="refund-confirm-title"
+            aria-describedby="refund-confirm-description"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="success-close"
+              onClick={() => setPendingRefund(null)}
+              aria-label="Close"
+            >
+              ×
+            </button>
+            <p className="overline">REFUND PAYMENT</p>
+            <h2 id="refund-confirm-title">
+              {hideBalances
+                ? 'Refund this payment?'
+                : `Refund ${pendingRefundAmount} ${pendingRefundSymbol}?`}
+            </h2>
+            <p className="success-recipient" id="refund-confirm-description">
+              Return this unclaimed payment to your wallet. The recipient will no longer be
+              able to claim it.
+            </p>
+            <div className="success-details claim-confirm-details">
+              <div>
+                <span>Refund amount</span>
+                <strong className="token-amount">
+                  <TokenLogo symbol={pendingRefundSymbol} size={14} />
+                  {hideBalances ? HIDDEN_AMOUNT : pendingRefundAmount}{' '}
+                  {pendingRefundSymbol}
+                </strong>
+              </div>
+              <div>
+                <span>Recipient</span>
+                <strong>
+                  {displayIdentity(pendingRefundType)}
+                  {pendingRefundIdentityValue ? ` · ${pendingRefundIdentityValue}` : ''}
+                </strong>
+              </div>
+              {address ? (
+                <div>
+                  <span>Return to</span>
+                  <strong>{shortAddress(address)}</strong>
+                </div>
+              ) : null}
+            </div>
+            <div className="success-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setPendingRefund(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={confirmRefund}
+              >
+                {hideBalances
+                  ? 'Refund payment'
+                  : `Refund ${pendingRefundAmount} ${pendingRefundSymbol}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {pendingUnlink ? (
         <div
           className="success-overlay"
@@ -11889,13 +11992,9 @@ export function WalletApp({
                       {group.amount} {group.symbol}
                     </strong>
                   </div>
-                  {group.fee ? (
+                  {group.fee && !actionIsRefund ? (
                     <div>
-                      <span>
-                        {actionIsRefund
-                          ? `Protocol fee retained (${group.symbol})`
-                          : `Claim all fee (${group.symbol})`}
-                      </span>
+                      <span>Claim all fee ({group.symbol})</span>
                       <strong className="token-amount">
                         <TokenLogo symbol={group.symbol} size={13} />
                         {group.fee} {group.symbol}
