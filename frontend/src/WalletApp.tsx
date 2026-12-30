@@ -1949,6 +1949,14 @@ function activityDescription(item: WalletActivity, credential?: StoredCredential
     const label = type ? displayIdentity(type) : 'identity';
     return `Claimed via ${label}`;
   }
+  if (item.kind === 'refund') {
+    if (type === 'wallet') return 'Refund received';
+    const label = type ? displayIdentity(type) : 'identity';
+    return `Refund from ${label}`;
+  }
+  if (item.direction === 'received' && item.status === 'refunded') {
+    return 'Payment refunded to sender';
+  }
   if (item.kind === 'transfer' || type === 'wallet') {
     return item.direction === 'sent' ? 'Sent to wallet' : 'Received from wallet';
   }
@@ -1963,6 +1971,7 @@ function activityDisplayAmount(item: WalletActivity) {
 function activityStatus(item: WalletActivity, address?: string | null) {
   if (item.kind === 'transfer') return 'Completed';
   if (item.kind === 'claim') return 'Claimed';
+  if (item.kind === 'refund') return 'Refunded';
   if (item.direction === 'sent') {
     if (item.consumed) return item.status === 'refunded' ? 'Refunded' : 'Claimed';
     return activityIsRefundable(item, address) ? 'Refundable' : 'Sent';
@@ -1971,10 +1980,18 @@ function activityStatus(item: WalletActivity, address?: string | null) {
 }
 
 function activityAmountSign(item: WalletActivity) {
-  if (item.kind !== 'transfer' && item.direction === 'sent' && item.status === 'refunded') {
-    return '+';
-  }
-  return item.direction === 'sent' ? '−' : '+';
+  if (item.kind === 'claim' || item.kind === 'refund') return '+';
+  if (item.kind === 'transfer') return item.direction === 'sent' ? '−' : '+';
+  if (item.direction === 'sent') return '−';
+  if (item.status === 'refunded') return '';
+  return '+';
+}
+
+function activityAmountTone(item: WalletActivity) {
+  const sign = activityAmountSign(item);
+  if (sign === '+') return 'is-credit';
+  if (sign === '−') return 'is-debit';
+  return 'is-neutral';
 }
 
 function activityStatusTone(item: WalletActivity, address?: string | null) {
@@ -2409,7 +2426,8 @@ function buildActivityReceipt(
   const isSent = item.direction === 'sent';
   const isClaim = item.kind === 'claim';
   const isTransfer = item.kind === 'transfer';
-  const isRefund = isSent && !isClaim && !isTransfer && item.status === 'refunded';
+  const isRefund = item.kind === 'refund';
+  const isRefundedDeposit = !isClaim && !isTransfer && !isRefund && item.status === 'refunded';
   const type = credential?.type ?? activityIdentityType(item) ?? 'wallet';
   const typeLabel = displayIdentity(type);
   const credentialLabel = credential
@@ -2455,7 +2473,11 @@ function buildActivityReceipt(
   const lines: ReceiptLine[] = [];
   if (isRefund) {
     lines.push({ label: 'Refunded', value: `${displayAmount} ${symbol}` });
-  } else {
+    lines.push({
+      label: 'Refund from',
+      value: `${typeLabel}${credentialLabel ? ` · ${credentialLabel}` : ''}`,
+    });
+  } else if (!isRefundedDeposit) {
     if (isSent && fee) {
       lines.push({ label: 'Protocol fee', value: `${fee} ${symbol}` });
     }
@@ -2469,7 +2491,7 @@ function buildActivityReceipt(
       value: item.counterparty_address ?? '',
       mono: true,
     });
-  } else if (isClaim) {
+  } else if (isClaim || isRefund) {
     lines.push({
       label: 'Wallet',
       value: walletAddress || 'Your wallet',
@@ -3516,6 +3538,7 @@ function sentCredentialLookupKeys(item: WalletActivity) {
   addKey(item.reference);
   addKey(item.identity_hash, SENT_CREDENTIAL_HASH_PREFIX);
   addKey(item.tx_hash, SENT_CREDENTIAL_TX_PREFIX);
+  addKey(item.origin_tx_hash, SENT_CREDENTIAL_TX_PREFIX);
   return Array.from(keys);
 }
 
@@ -3527,7 +3550,7 @@ function resolveActivityCredential(
   if (item.kind === 'transfer' && item.counterparty_address) {
     return { type: 'wallet', value: item.counterparty_address };
   }
-  if (item.direction === 'sent') {
+  if (item.direction === 'sent' || item.kind === 'refund') {
     for (const key of sentCredentialLookupKeys(item)) {
       const sent = sentCredentials[key];
       if (sent) return sent;
@@ -3545,14 +3568,16 @@ function resolveActivityCredential(
 function activityTxHash(item: WalletActivity) {
   const txHash = item.tx_hash?.trim();
   if (txHash) return txHash;
-  if (item.kind === 'transfer' || item.kind === 'claim') {
+  if (item.kind === 'transfer' || item.kind === 'claim' || item.kind === 'refund') {
     return item.reference?.trim() ?? '';
   }
   return '';
 }
 
 function activityRefundDeadline(item: WalletActivity) {
-  if (item.kind === 'transfer' || item.kind === 'claim') return null;
+  if (item.kind === 'transfer' || item.kind === 'claim' || item.kind === 'refund') {
+    return null;
+  }
   if (item.refund_deadline) {
     const serverDeadline = Number(item.refund_deadline);
     if (Number.isFinite(serverDeadline) && serverDeadline > 0) {
@@ -3567,14 +3592,18 @@ function activityRefundDeadline(item: WalletActivity) {
 }
 
 function activityRefundRecipient(item: WalletActivity) {
-  if (item.kind === 'transfer' || item.kind === 'claim') return null;
+  if (item.kind === 'transfer' || item.kind === 'claim' || item.kind === 'refund') {
+    return null;
+  }
   return item.refunder_address || item.funder_address || null;
 }
 
 function activityIsRefundable(item: WalletActivity, address?: string | null) {
   if (!address) return false;
   if (item.direction !== 'sent') return false;
-  if (item.kind === 'transfer' || item.kind === 'claim') return false;
+  if (item.kind === 'transfer' || item.kind === 'claim' || item.kind === 'refund') {
+    return false;
+  }
   if (item.consumed || item.status !== 'funded') return false;
   if (activityRefundRecipient(item) !== address) return false;
   const deadline = activityRefundDeadline(item);
@@ -3626,14 +3655,17 @@ function ActivityDetail({
   const receipt = buildActivityReceipt(item, credential, walletAddress);
   const [receiptNotice, setReceiptNotice] = useState('');
   const receiptFlight = useSingleFlight();
-  const counterpartyFull =
-    item.kind === 'transfer'
+  const isRefundEvent = item.kind === 'refund';
+  const counterpartyFull = isRefundEvent
+    ? walletAddress ?? item.funder_address ?? ''
+    : item.kind === 'transfer'
       ? item.counterparty_address ?? ''
       : isSent
         ? credential?.value ?? ''
         : item.funder_address;
-  const counterpartyDisplay =
-    item.kind === 'transfer'
+  const counterpartyDisplay = isRefundEvent
+    ? shortAddress(counterpartyFull)
+    : item.kind === 'transfer'
       ? shortAddress(counterpartyFull)
       : isSent
         ? credential
@@ -3693,7 +3725,7 @@ function ActivityDetail({
           </strong>
         </div>
         <div className="activity-detail-item">
-          <span>{isSent ? 'Recipient' : 'Sender'}</span>
+          <span>{isRefundEvent ? 'Returned to' : isSent ? 'Recipient' : 'Sender'}</span>
           <strong title={counterpartyFull || undefined}>{counterpartyDisplay || 'N/A'}</strong>
         </div>
         <div className="activity-detail-item">
@@ -5028,7 +5060,10 @@ export function WalletApp({
         return item;
       });
       const pending = current.filter((item) => {
-        if (item.kind === 'claim' && item.deposit_id.startsWith('claim-')) {
+        if (
+          (item.kind === 'claim' || item.kind === 'refund') &&
+          item.deposit_id.startsWith(`${item.kind}-`)
+        ) {
           return !persistedIds.has(item.deposit_id);
         }
         if (item.deposit_id.startsWith('pending-')) {
@@ -5087,7 +5122,8 @@ export function WalletApp({
     });
   }
 
-  function applyOptimisticRefund(depositId: string, txHash: string) {
+  function applyOptimisticRefund(item: WalletActivity, txHash: string) {
+    const depositId = item.deposit_id;
     inboxCache.current.clear();
     const refundedInbox = inboxRef.current.map((deposit) =>
       deposit.deposit_id === depositId
@@ -5096,20 +5132,39 @@ export function WalletApp({
     );
     inboxRef.current = refundedInbox;
     setInbox(refundedInbox);
-    setActivity((current) =>
-      current.map((item) =>
-        item.deposit_id === depositId
+    setActivity((current) => {
+      const refundedAt = String(Math.floor(Date.now() / 1000));
+      const refundRow: WalletActivity = {
+        ...item,
+        deposit_id: `refund-${depositId}`,
+        funded_at: refundedAt,
+        consumed: true,
+        status: 'refunded',
+        claimable: false,
+        direction: 'received',
+        kind: 'refund',
+        counterparty_address: null,
+        tx_hash: txHash,
+        origin_tx_hash: item.tx_hash ?? null,
+        refundable: false,
+        refund_deadline: null,
+      };
+      const updated = current.map((entry) =>
+        entry.deposit_id === depositId
           ? {
-              ...item,
+              ...entry,
               consumed: true,
               status: 'refunded',
               claimable: false,
               refundable: false,
-              tx_hash: txHash,
             }
-          : item,
-      ),
-    );
+          : entry,
+      );
+      return [
+        refundRow,
+        ...updated.filter((entry) => entry.deposit_id !== refundRow.deposit_id),
+      ].sort((a, b) => Number(b.funded_at) - Number(a.funded_at));
+    });
   }
 
   function showError(
@@ -7314,6 +7369,7 @@ export function WalletApp({
     if (
       item.kind === 'transfer' ||
       item.kind === 'claim' ||
+      item.kind === 'refund' ||
       !/^\d+$/.test(item.deposit_id)
     ) {
       showError(
@@ -7368,7 +7424,7 @@ export function WalletApp({
         token_address: prepared.deposit.token_address || item.token_address,
       });
       const refunded = formatUnits(prepared.deposit.net_amount, decimals);
-      applyOptimisticRefund(item.deposit_id, result.txHash);
+      applyOptimisticRefund(item, result.txHash);
       setActionSuccess({
         mode: 'refund',
         count: 1,
@@ -8487,7 +8543,12 @@ export function WalletApp({
           ? new Date(fundedAt * 1000).toISOString()
           : '',
         direction: isSent ? 'Sent' : 'Received',
-        kind: item.kind === 'transfer' ? 'Direct transfer' : 'Identity payment',
+        kind:
+          item.kind === 'transfer'
+            ? 'Direct transfer'
+            : item.kind === 'refund'
+              ? 'Refund'
+              : 'Identity payment',
         asset: assetSymbol(item),
         amount: netAmount,
         fee: feeAmount,
@@ -8496,7 +8557,10 @@ export function WalletApp({
         identityType: type ? displayIdentity(type) : '',
         credential: credential ? credential.value : '',
         txHash: activityTxHash(item),
-        depositId: item.kind === 'transfer' ? '' : item.deposit_id,
+        depositId:
+          item.kind === 'transfer'
+            ? ''
+            : item.deposit_id.replace(/^(?:claim|refund)-/, ''),
       };
     });
 
@@ -9343,9 +9407,7 @@ export function WalletApp({
                           </span>
                           <span className="activity-info">
                             <strong
-                              className={`token-amount ${
-                                activityAmountSign(item) === '+' ? 'is-credit' : 'is-debit'
-                              }`}
+                              className={`token-amount ${activityAmountTone(item)}`}
                             >
                               <TokenLogo symbol={assetSymbol(item)} size={15} />
                               <span>
@@ -9620,9 +9682,7 @@ export function WalletApp({
                                 </span>
                                 <span className="activity-info">
                                   <strong
-                                    className={`token-amount ${
-                                      activityAmountSign(item) === '+' ? 'is-credit' : 'is-debit'
-                                    }`}
+                                    className={`token-amount ${activityAmountTone(item)}`}
                                   >
                                     <TokenLogo symbol={assetSymbol(item)} size={15} />
                                     <span>

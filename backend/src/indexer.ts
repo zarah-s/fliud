@@ -115,10 +115,11 @@ async function markConsumed(
   ledgerClosedAt = "",
 ): Promise<void> {
   const closedAtMs = Date.parse(ledgerClosedAt);
-  const claimedAt =
-    status === "claimed" && Number.isFinite(closedAtMs)
-      ? new Date(closedAtMs).toISOString()
-      : null;
+  const settledAt = Number.isFinite(closedAtMs)
+    ? new Date(closedAtMs).toISOString()
+    : null;
+  const claimedAt = status === "claimed" ? settledAt : null;
+  const refundedAt = status === "refunded" ? settledAt : null;
   const result = await pool.query(
     `UPDATE indexed_deposits
         SET consumed = true,
@@ -135,10 +136,14 @@ async function markConsumed(
               WHEN $2 = 'claimed' THEN COALESCE(claimed_at, $5::timestamptz, now())
               ELSE claimed_at
             END,
+            refunded_at = CASE
+              WHEN $2 = 'refunded' THEN COALESCE(refunded_at, $5::timestamptz, now())
+              ELSE refunded_at
+            END,
             last_seen_ledger = GREATEST(last_seen_ledger, $3),
             updated_at = now()
       WHERE deposit_id = $1`,
-    [depositId.toString(), status, ledger, txHash, claimedAt],
+    [depositId.toString(), status, ledger, txHash, claimedAt ?? refundedAt],
   );
   if ((result.rowCount ?? 0) > 0) return;
   try {
@@ -146,7 +151,7 @@ async function markConsumed(
     await upsertDeposit(deposit, ledger, status);
     if (
       (status === "claimed" && (txHash || claimedAt)) ||
-      (status === "refunded" && txHash)
+      (status === "refunded" && (txHash || refundedAt))
     ) {
       await pool.query(
         `UPDATE indexed_deposits
@@ -161,9 +166,13 @@ async function markConsumed(
                 claimed_at = CASE
                   WHEN $2 = 'claimed' THEN COALESCE(claimed_at, $4::timestamptz, now())
                   ELSE claimed_at
+                END,
+                refunded_at = CASE
+                  WHEN $2 = 'refunded' THEN COALESCE(refunded_at, $4::timestamptz, now())
+                  ELSE refunded_at
                 END
           WHERE deposit_id = $1`,
-        [depositId.toString(), status, txHash, claimedAt],
+        [depositId.toString(), status, txHash, claimedAt ?? refundedAt],
       );
     }
   } catch (error) {

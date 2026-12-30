@@ -1494,7 +1494,9 @@ app.get("/api/activity", authenticate, async (req: AuthenticatedRequest, res) =>
             d.fund_tx_hash,
             d.claim_tx_hash,
             d.refund_tx_hash,
-            EXTRACT(EPOCH FROM d.claimed_at)::bigint::text AS claimed_at
+            EXTRACT(EPOCH FROM d.claimed_at)::bigint::text AS claimed_at,
+            EXTRACT(EPOCH FROM d.refunded_at)::bigint::text AS refunded_at,
+            EXTRACT(EPOCH FROM d.updated_at)::bigint::text AS updated_at
        FROM indexed_deposits d
       WHERE ($2::text IS NOT NULL
              AND (d.funder_address = $2 OR d.refunder_address = $2))
@@ -1569,10 +1571,7 @@ app.get("/api/activity", authenticate, async (req: AuthenticatedRequest, res) =>
       counterparty_address: null,
       refundable,
       refund_deadline: refundDeadline === null ? null : String(refundDeadline),
-      tx_hash:
-        serialized.status === "refunded" && refundTxHash
-          ? refundTxHash
-          : fundTxHash || claimTxHash || refundTxHash || null,
+      tx_hash: fundTxHash || claimTxHash || refundTxHash || null,
     });
     if (
       direction === "received" &&
@@ -1598,6 +1597,39 @@ app.get("/api/activity", authenticate, async (req: AuthenticatedRequest, res) =>
         refundable: false,
         refund_deadline: null,
         tx_hash: claimTxHash,
+        origin_tx_hash: fundTxHash || null,
+      });
+    }
+    if (
+      direction === "sent" &&
+      serialized.status === "refunded" &&
+      Boolean(address) &&
+      refundRecipient === address &&
+      refundTxHash
+    ) {
+      const refundedAt = Number(row.refunded_at);
+      const updatedAt = Number(row.updated_at);
+      depositActivity.push({
+        ...serialized,
+        deposit_id: `refund-${serialized.deposit_id}`,
+        funded_at: String(
+          Number.isFinite(refundedAt) && refundedAt > 0
+            ? refundedAt
+            : Number.isFinite(updatedAt) && updatedAt > 0
+              ? updatedAt
+              : Number(serialized.funded_at),
+        ),
+        consumed: true,
+        status: "refunded",
+        claimable: false,
+        direction: "received",
+        reference,
+        kind: "refund",
+        counterparty_address: null,
+        refundable: false,
+        refund_deadline: null,
+        tx_hash: refundTxHash,
+        origin_tx_hash: fundTxHash || null,
       });
     }
   }

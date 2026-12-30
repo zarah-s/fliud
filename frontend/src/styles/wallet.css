@@ -2367,6 +2367,10 @@ select:focus-visible {
   color: var(--tone-debit);
 }
 
+.activity-info strong.token-amount.is-neutral > span:not(.token-logo-wrap) {
+  color: var(--muted);
+}
+
 .activity-info small {
   margin-top: 2px;
   color: var(--muted);

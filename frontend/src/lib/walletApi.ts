@@ -96,12 +96,15 @@ export type WalletClaimableInbox = {
   deposits: InboxDeposit[];
 };
 
+export type WalletActivityKind = 'deposit' | 'transfer' | 'claim' | 'refund';
+
 export type WalletActivity = InboxDeposit & {
   direction: 'sent' | 'received';
   reference: string;
-  kind?: 'deposit' | 'transfer' | 'claim';
+  kind?: WalletActivityKind;
   counterparty_address?: string | null;
   tx_hash?: string | null;
+  origin_tx_hash?: string | null;
   refundable?: boolean;
   refund_deadline?: string | null;
 };

@@ -53,7 +53,11 @@ export async function initializeDatabase() {
     ALTER TABLE indexed_deposits ADD COLUMN IF NOT EXISTS claim_tx_hash TEXT;
     ALTER TABLE indexed_deposits ADD COLUMN IF NOT EXISTS refund_tx_hash TEXT;
     ALTER TABLE indexed_deposits ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+    ALTER TABLE indexed_deposits ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
     ALTER TABLE indexed_deposits ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+    UPDATE indexed_deposits
+       SET refunded_at = updated_at
+     WHERE status = 'refunded' AND refunded_at IS NULL;
     CREATE INDEX IF NOT EXISTS indexed_deposits_identity
       ON indexed_deposits (identity_hash, consumed, funded_at DESC);
     CREATE TABLE IF NOT EXISTS proof_cache (
