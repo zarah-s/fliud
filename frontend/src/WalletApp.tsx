@@ -1301,6 +1301,7 @@ function AddressCopyMenu({
   variant,
   accountLinks,
   linkingType,
+  holdOpen = false,
 }: {
   address: string | null | undefined;
   identities: AddressCopyIdentity[];
@@ -1309,6 +1310,7 @@ function AddressCopyMenu({
   variant: 'balance' | 'address-box' | 'profile-address';
   accountLinks?: AddressCopyLinkAction[];
   linkingType?: string | null;
+  holdOpen?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [scrollHints, setScrollHints] = useState({ up: false, down: false });
@@ -1349,6 +1351,7 @@ function AddressCopyMenu({
   const hasAccountLinks = Boolean(accountLinks?.length);
   const isBalanceAccounts = variant === 'balance' && hasAccountLinks;
   const linkBusy = hasAccountLinks && Boolean(linkingType);
+  const menuLocked = linkBusy || holdOpen;
 
   function clearCloseTimer() {
     if (closeTimer.current !== null) {
@@ -1366,7 +1369,7 @@ function AddressCopyMenu({
   }
 
   function scheduleHoverClose() {
-    if (linkBusy) return;
+    if (menuLocked) return;
     clearCloseTimer();
     closeTimer.current = window.setTimeout(() => {
       openedByHover.current = false;
@@ -1375,7 +1378,7 @@ function AddressCopyMenu({
   }
 
   function toggleMenu() {
-    if (linkBusy) return;
+    if (menuLocked) return;
     clearCloseTimer();
     if (open && openedByHover.current) {
       openedByHover.current = false;
@@ -1453,13 +1456,13 @@ function AddressCopyMenu({
   }, [open, options.length, unlinkedActions.length]);
 
   useEffect(() => {
-    if (!linkBusy) return;
+    if (!menuLocked) return;
     clearCloseTimer();
-    openedByHover.current = false;
-  }, [linkBusy]);
+    if (linkBusy) openedByHover.current = false;
+  }, [menuLocked, linkBusy]);
 
   useEffect(() => {
-    if (!open || linkBusy) return;
+    if (!open || menuLocked) return;
     const closeOnOutsideClick = (event: MouseEvent) => {
       if (
         rootRef.current &&
@@ -1482,7 +1485,7 @@ function AddressCopyMenu({
       document.removeEventListener('mousedown', closeOnOutsideClick);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, [open, linkBusy]);
+  }, [open, menuLocked]);
 
   const containerClass =
     variant === 'balance'
@@ -1602,7 +1605,7 @@ function AddressCopyMenu({
                 className={`address-copy-option${
                   option.type === 'wallet' ? ' mono' : ''
                 }`}
-                disabled={linkBusy}
+                disabled={menuLocked}
                 onClick={() => void onCopy(option.value, option.key)}
               >
                 <span className="address-copy-option-icon">
@@ -1626,9 +1629,9 @@ function AddressCopyMenu({
                     type="button"
                     role="menuitem"
                     className="address-copy-option address-copy-option-link"
-                    disabled={linkBusy}
+                    disabled={menuLocked}
                     onClick={() => {
-                      if (linkBusy) return;
+                      if (menuLocked) return;
                       openedByHover.current = false;
                       item.onLink();
                     }}
@@ -1648,7 +1651,7 @@ function AddressCopyMenu({
               </>
             ) : null}
           </div>
-          {!linkBusy && (scrollHints.up || scrollHints.down) ? (
+          {!menuLocked && (scrollHints.up || scrollHints.down) ? (
             <>
               <div className="address-copy-scroll-fade" aria-hidden="true" />
               <button
@@ -9185,6 +9188,7 @@ export function WalletApp({
                     variant="balance"
                     accountLinks={accountLinks}
                     linkingType={linkingType}
+                    holdOpen={privyModalOpen}
                   />
                 </div>
               </div>
@@ -11277,6 +11281,7 @@ export function WalletApp({
                   variant="address-box"
                   accountLinks={accountLinks}
                   linkingType={linkingType}
+                  holdOpen={privyModalOpen}
                 />
                 <p className="card-note">
                   Send XLM or any supported asset to this address.
@@ -11336,6 +11341,7 @@ export function WalletApp({
                     variant="profile-address"
                     accountLinks={accountLinks}
                     linkingType={linkingType}
+                    holdOpen={privyModalOpen}
                   />
                 </div>
               </div>
